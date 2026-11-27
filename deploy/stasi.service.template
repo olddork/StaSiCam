@@ -1,0 +1,18 @@
+[Unit]
+Description=StaSi Multi-Camera Surveillance Service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__INSTALL_DIR__
+ExecStart=__INSTALL_DIR__/.venv/bin/python -m stasi --config config/config.yaml --cameras config/cameras.yaml --env .env
+Restart=always
+RestartSec=5
+Nice=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

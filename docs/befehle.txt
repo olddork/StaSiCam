@@ -1,0 +1,60 @@
+Analyzed stasi.service.template:L1-17
+Analyzed setup_linux_host.sh:L1-57
+Analyzed deploy.ps1:L1-99
+Analyzed __main__.py:L1-46
+
+The cleanest way to make starting/stopping work seamlessly from **both** Windows and Linux is to always run StaSi in **one place** — as the `stasi.service` systemd service on the Linux laptop (installed by [setup_linux_host.sh](file:///b:/StaSi/deploy/setup_linux_host.sh#L34-L42)) — and let your Windows PC act as a remote control over SSH.
+
+Because both machines control the exact same `stasi.service`, starting it from Windows and stopping it from Linux (or vice versa) works automatically with zero conflicts.
+
+---
+
+### 1. Start / Stop / Check on the Linux Laptop
+On the Acer Linux Mint laptop, open a terminal and use `systemctl`:
+
+```bash
+sudo systemctl start stasi.service      # Start
+sudo systemctl stop stasi.service       # Stop
+sudo systemctl restart stasi.service    # Restart
+sudo systemctl status stasi.service     # Check status
+journalctl -u stasi.service -f          # Watch live logs (Ctrl+C to exit)
+```
+
+*(Note: `setup_linux_host.sh` enables `stasi.service` to start automatically on boot. If you only want it to run when you explicitly start it, run `sudo systemctl disable stasi.service` once.)*
+
+---
+
+### 2. Create Windows Shortcuts to Control It Over the Network
+Assuming you have SSH key login set up (see [SETUP.md](file:///b:/StaSi/docs/SETUP.md#L19-L26)), right-click your Windows Desktop → **New → Shortcut** and use one of these as the **Location** (replace `steffen@192.168.178.98` with your `<LINUX_USER>@<ACER_IP>`):
+
+- **Start StaSi:**
+  ```text
+  ssh -t steffen@192.168.178.98 "sudo systemctl start stasi.service && systemctl status stasi.service --no-pager -n 5"
+  ```
+- **Stop StaSi:**
+  ```text
+  ssh -t steffen@192.168.178.98 "sudo systemctl stop stasi.service && echo StaSi stopped"
+  ```
+- **Live Logs (opens a console window):**
+  ```text
+  ssh -t steffen@192.168.178.98 "journalctl -u stasi.service -f"
+  ```
+
+#### Optional: Make the Windows shortcuts 1-click (no sudo password prompt)
+On the Linux laptop, allow passwordless `systemctl` **only** for `stasi.service`:
+```bash
+echo "$(whoami) ALL=(ALL) NOPASSWD: /usr/bin/systemctl start stasi.service, /usr/bin/systemctl stop stasi.service, /usr/bin/systemctl restart stasi.service, /usr/bin/systemctl status stasi.service" | sudo tee /etc/sudoers.d/stasi
+sudo chmod 440 /etc/sudoers.d/stasi
+```
+With SSH keys + that sudoers rule, double-clicking the Windows Start/Stop shortcuts works immediately without asking for any password.
+
+---
+
+### 3. Stopping From the Other Machine (and an Important Warning)
+- **If it runs as `stasi.service` on Linux:**
+  - Started via Windows shortcut → stop on Linux with `sudo systemctl stop stasi.service`.
+  - Started on Linux → stop from Windows with your **Stop StaSi** shortcut.
+  - Want to just pause motion alerts without shutting the app down? Use **`/disarm`** and **`/arm`** right inside Telegram from any device.
+- **If you actually run the Python process *locally on Windows* (`uv run python -m stasi`):**
+  - **Do not run it on Windows and Linux at the same time** — Telegram polling ([telegram_bot.py](file:///b:/StaSi/src/stasi/bot/telegram_bot.py#L723)) only allows one active instance per bot token, so two instances will fight each other and throw `Conflict` errors.
+  - A process running locally on Windows cannot be stopped from Linux unless you also install/enable **Windows OpenSSH Server** on the Windows PC and `ssh` back into it (`taskkill`), which is extra hassle compared to just running `stasi.service` on the Linux laptop and controlling it remotely from Windows.

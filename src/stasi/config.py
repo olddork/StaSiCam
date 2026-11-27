@@ -1,0 +1,477 @@
+"""Configuration loading, validation, and persistent runtime state."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any, Optional
+
+import yaml
+from dotenv import load_dotenv
+
+
+ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+
+
+class RecordingMode(str, Enum):
+    PRE_POST = "pre_post"
+    POST_ONLY = "post_only"
+    CONTINUOUS = "continuous"
+
+    @property
+    def label(self) -> str:
+        return {
+            RecordingMode.PRE_POST: "Pre+Post Clip",
+            RecordingMode.POST_ONLY: "Post-Only",
+            RecordingMode.CONTINUOUS: "24/7 Loop + Events",
+        }[self]
+
+
+class Sensitivity(str, Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+    @property
+    def thresholds(self) -> tuple[int, float]:
+        """Returns (pixel_diff_threshold 0..255, changed_area_percent)."""
+        return {
+            Sensitivity.LOW: (35, 3.0),
+            Sensitivity.MEDIUM: (25, 1.5),
+            Sensitivity.HIGH: (18, 0.7),
+        }[self]
+
+
+def _expand_env(value: Any) -> Any:
+    if isinstance(value, str):
+        def _repl(match: re.Match[str]) -> str:
+            var_name = match.group(1)
+            default = match.group(2) if match.group(2) is not None else ""
+            return os.environ.get(var_name, default)
+        return ENV_PATTERN.sub(_repl, value)
+    if isinstance(value, list):
+        return [_expand_env(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _expand_env(v) for k, v in value.items()}
+    return value
+
+
+def _parse_chat_ids(raw: Any) -> list[int]:
+    if isinstance(raw, list):
+        return [int(x) for x in raw if str(x).strip()]
+    if isinstance(raw, int):
+        return [raw]
+    if isinstance(raw, str):
+        ids: list[int] = []
+        for part in raw.split(","):
+            s = part.strip()
+            if s:
+                ids.append(int(s))
+        return ids
+    return []
+
+
+@dataclass
+class AppSettings:
+    data_dir: Path = Path("./data")
+    ram_buffer_dir: Path = Path("/dev/shm/stasi")
+    ffmpeg_bin: str = "ffmpeg"
+    log_level: str = "INFO"
+    rtsp_transport: str = "udp"
+
+    def resolved_ram_buffer_dir(self) -> Path:
+        """Use /dev/shm on Linux when available; otherwise fall back inside data_dir."""
+        parent = self.ram_buffer_dir.parent
+        if os.name == "posix" and parent.exists() and os.access(parent, os.W_OK):
+            return self.ram_buffer_dir
+        return self.data_dir / "ram_buffer"
+
+
+@dataclass
+class HealthSettings:
+    enabled: bool = True
+    check_interval_seconds: int = 30
+    offline_grace_seconds: int = 120
+    startup_grace_seconds: int = 90
+    notify_recovery: bool = True
+
+
+@dataclass
+class TelegramSettings:
+    bot_token: str = ""
+    allowed_chat_ids: list[int] = field(default_factory=list)
+    send_clip_in_telegram: bool = True
+    max_telegram_video_mb: int = 45
+    auto_delete_hours: int = 0
+
+
+@dataclass
+class RecordingSettings:
+    default_mode: RecordingMode = RecordingMode.PRE_POST
+    pre_seconds: int = 6
+    post_seconds: int = 10
+    ring_segment_seconds: int = 2
+    continuous_segment_seconds: int = 300
+    max_continuous_gb: float = 200.0
+    manual_clip_seconds: int = 15
+
+
+@dataclass
+class GDriveSettings:
+    credentials_file: Path = Path("./secrets/credentials.json")
+    token_file: Path = Path("./secrets/token.json")
+    root_folder_name: str = "StaSi"
+    root_folder_id: str = ""
+    share_anyone_with_link: bool = False
+
+
+@dataclass
+class SpoolSettings:
+    retention_days: int = 7
+    max_spool_gb: float = 50.0
+    initial_retry_seconds: int = 10
+    max_retry_seconds: int = 900
+    worker_poll_seconds: int = 2
+
+
+@dataclass
+class StorageSettings:
+    backend: str = "gdrive"
+    mirror_dir: Optional[Path] = None
+    gdrive: GDriveSettings = field(default_factory=GDriveSettings)
+    spool: SpoolSettings = field(default_factory=SpoolSettings)
+
+
+@dataclass
+class MotionConfig:
+    enabled: bool = True
+    fps: int = 2
+    width: int = 160
+    height: int = 90
+    sensitivity: Sensitivity = Sensitivity.MEDIUM
+    cooldown_seconds: int = 30
+    ptz_settle_seconds: int = 6
+    exclude_zones: list[list[float]] = field(default_factory=list)
+
+
+@dataclass
+class PTZConfig:
+    type: str = "none"
+    host: str = ""
+    port: int = 8899
+    username: str = "admin"
+    password: str = ""
+    profile_token: Optional[str] = None
+    ptz_url: Optional[str] = None
+    auth_mode: str = "auto"  # auto | wsse | none
+    move_mode: str = "continuous"  # continuous | relative
+    speed: float = 0.5
+    step_duration: float = 0.4
+    invert_pan: bool = False
+    invert_tilt: bool = False
+
+
+@dataclass
+class CameraConfig:
+    id: str
+    name: str
+    main_rtsp: str
+    sub_rtsp: str
+    short_id: str = ""
+    enabled: bool = True
+    recording_mode: Optional[RecordingMode] = None
+    rtsp_transport: Optional[str] = None
+    armed: bool = True
+    motion: MotionConfig = field(default_factory=MotionConfig)
+    ptz: PTZConfig = field(default_factory=PTZConfig)
+
+
+def normalize_short_id(raw: str) -> str:
+    """Normalizes a user-supplied camera short ID to lowercase [a-z0-9_-]."""
+    cleaned = re.sub(r"[^a-z0-9_-]+", "", raw.strip().lower())
+    return cleaned[:16]
+
+
+def _derive_short_id(cam_id: str, name: str, raw_short: Optional[str], used: set[str]) -> str:
+    """Produces a short, recognizable, unique handle for slash commands."""
+    reserved = {"all", "none", "help", "status"}
+    candidates: list[str] = []
+    if raw_short:
+        candidates.append(normalize_short_id(raw_short))
+    if not re.fullmatch(r"cam\d+", cam_id.lower()):
+        candidates.append(normalize_short_id(cam_id))
+
+    words = re.findall(r"[A-Za-z0-9]+", name.lower())
+    if len(words) >= 2:
+        candidates.append("".join(w[0] for w in words)[:6])
+    if words:
+        w0 = words[0]
+        # Common compound German/English words -> crisp 2-4 char handle
+        if w0 == "wintergarten":
+            candidates.append("wg")
+        candidates.append(w0[:3] if len(w0) > 4 else w0)
+        candidates.append(w0[:4])
+    candidates.append(normalize_short_id(cam_id))
+
+    for cand in candidates:
+        if cand and cand not in reserved and cand not in used:
+            return cand
+
+    base = normalize_short_id(raw_short or cam_id) or "cam"
+    idx = 2
+    while f"{base}{idx}" in used:
+        idx += 1
+    return f"{base}{idx}"
+
+
+@dataclass
+class StaSiConfig:
+    app: AppSettings
+    telegram: TelegramSettings
+    recording: RecordingSettings
+    storage: StorageSettings
+    cameras: list[CameraConfig]
+    base_dir: Path
+    health: HealthSettings = field(default_factory=HealthSettings)
+
+    def resolve_path(self, p: Path) -> Path:
+        return p if p.is_absolute() else (self.base_dir / p).resolve()
+
+
+def load_config(
+    config_path: Path | str = "config/config.yaml",
+    cameras_path: Path | str = "config/cameras.yaml",
+    env_path: Optional[Path | str] = ".env",
+) -> StaSiConfig:
+    config_file = Path(config_path).resolve()
+    cameras_file = Path(cameras_path).resolve()
+    base_dir = config_file.parent.parent
+
+    if env_path is not None:
+        env_file = Path(env_path)
+        if not env_file.is_absolute():
+            env_file = base_dir / env_file
+        if env_file.exists():
+            load_dotenv(env_file, override=False)
+
+    if not config_file.exists():
+        raise FileNotFoundError(
+            f"Config file not found: {config_file} "
+            f"(copy config/config.yaml.example to config/config.yaml)"
+        )
+    if not cameras_file.exists():
+        raise FileNotFoundError(
+            f"Cameras file not found: {cameras_file} "
+            f"(copy config/cameras.yaml.example to config/cameras.yaml)"
+        )
+
+    raw_cfg = _expand_env(yaml.safe_load(config_file.read_text(encoding="utf-8")) or {})
+    raw_cams = _expand_env(yaml.safe_load(cameras_file.read_text(encoding="utf-8")) or {})
+
+    app_raw = raw_cfg.get("app", {})
+    raw_transport = str(app_raw.get("rtsp_transport", "udp")).strip().lower()
+    if raw_transport not in ("udp", "tcp"):
+        raise ValueError(f"Unsupported app.rtsp_transport: {raw_transport!r} (expected 'udp' or 'tcp')")
+    app_settings = AppSettings(
+        data_dir=Path(app_raw.get("data_dir", "./data")),
+        ram_buffer_dir=Path(app_raw.get("ram_buffer_dir", "/dev/shm/stasi")),
+        ffmpeg_bin=str(app_raw.get("ffmpeg_bin", "ffmpeg")),
+        log_level=str(app_raw.get("log_level", "INFO")).upper(),
+        rtsp_transport=raw_transport,
+    )
+
+    health_raw = raw_cfg.get("health", {}) or {}
+    health_settings = HealthSettings(
+        enabled=bool(health_raw.get("enabled", True)),
+        check_interval_seconds=max(5, int(health_raw.get("check_interval_seconds", 30))),
+        offline_grace_seconds=max(10, int(health_raw.get("offline_grace_seconds", 120))),
+        startup_grace_seconds=max(10, int(health_raw.get("startup_grace_seconds", 90))),
+        notify_recovery=bool(health_raw.get("notify_recovery", True)),
+    )
+
+    tg_raw = raw_cfg.get("telegram", {})
+    raw_autodel = int(tg_raw.get("auto_delete_hours", 0) or 0)
+    if raw_autodel not in (0, 24, 48):
+        raise ValueError(
+            f"Unsupported telegram.auto_delete_hours: {raw_autodel!r} (expected 0, 24, or 48)"
+        )
+    telegram_settings = TelegramSettings(
+        bot_token=str(tg_raw.get("bot_token", "")).strip(),
+        allowed_chat_ids=_parse_chat_ids(tg_raw.get("allowed_chat_ids", "")),
+        send_clip_in_telegram=bool(tg_raw.get("send_clip_in_telegram", True)),
+        max_telegram_video_mb=int(tg_raw.get("max_telegram_video_mb", 45)),
+        auto_delete_hours=raw_autodel,
+    )
+
+    rec_raw = raw_cfg.get("recording", {})
+    recording_settings = RecordingSettings(
+        default_mode=RecordingMode(rec_raw.get("default_mode", "pre_post")),
+        pre_seconds=int(rec_raw.get("pre_seconds", 6)),
+        post_seconds=int(rec_raw.get("post_seconds", 10)),
+        ring_segment_seconds=max(1, int(rec_raw.get("ring_segment_seconds", 2))),
+        continuous_segment_seconds=max(30, int(rec_raw.get("continuous_segment_seconds", 300))),
+        max_continuous_gb=float(rec_raw.get("max_continuous_gb", 200.0)),
+        manual_clip_seconds=max(3, int(rec_raw.get("manual_clip_seconds", 15))),
+    )
+
+    st_raw = raw_cfg.get("storage", {})
+    gd_raw = st_raw.get("gdrive", {})
+    sp_raw = st_raw.get("spool", {})
+    mirror_raw = st_raw.get("mirror_dir")
+    storage_settings = StorageSettings(
+        backend=str(st_raw.get("backend", "gdrive")).lower(),
+        mirror_dir=Path(mirror_raw) if mirror_raw else None,
+        gdrive=GDriveSettings(
+            credentials_file=Path(gd_raw.get("credentials_file", "./secrets/credentials.json")),
+            token_file=Path(gd_raw.get("token_file", "./secrets/token.json")),
+            root_folder_name=str(gd_raw.get("root_folder_name", "StaSi")),
+            root_folder_id=str(gd_raw.get("root_folder_id", "")).strip(),
+            share_anyone_with_link=bool(gd_raw.get("share_anyone_with_link", False)),
+        ),
+        spool=SpoolSettings(
+            retention_days=max(0, int(sp_raw.get("retention_days", 7))),
+            max_spool_gb=float(sp_raw.get("max_spool_gb", 50.0)),
+            initial_retry_seconds=max(2, int(sp_raw.get("initial_retry_seconds", 10))),
+            max_retry_seconds=max(30, int(sp_raw.get("max_retry_seconds", 900))),
+            worker_poll_seconds=max(1, int(sp_raw.get("worker_poll_seconds", 2))),
+        ),
+    )
+
+    cameras: list[CameraConfig] = []
+    seen_ids: set[str] = set()
+    used_short_ids: set[str] = set()
+    for item in raw_cams.get("cameras", []):
+        cam_id = str(item["id"]).strip()
+        if not cam_id or cam_id in seen_ids:
+            raise ValueError(f"Duplicate or empty camera id: {cam_id!r}")
+        seen_ids.add(cam_id)
+        cam_name = str(item.get("name", cam_id))
+        short_id = _derive_short_id(
+            cam_id=cam_id,
+            name=cam_name,
+            raw_short=str(item["short_id"]) if item.get("short_id") else None,
+            used=used_short_ids,
+        )
+        used_short_ids.add(short_id)
+
+        m_raw = item.get("motion", {}) or {}
+        motion_cfg = MotionConfig(
+            enabled=bool(m_raw.get("enabled", True)),
+            fps=max(1, int(m_raw.get("fps", 2))),
+            width=max(32, int(m_raw.get("width", 160))),
+            height=max(24, int(m_raw.get("height", 90))),
+            sensitivity=Sensitivity(m_raw.get("sensitivity", "medium")),
+            cooldown_seconds=max(1, int(m_raw.get("cooldown_seconds", 30))),
+            ptz_settle_seconds=max(0, int(m_raw.get("ptz_settle_seconds", 4))),
+            exclude_zones=[
+                [float(c) for c in zone]
+                for zone in (m_raw.get("exclude_zones") or [])
+                if len(zone) == 4
+            ],
+        )
+
+        p_raw = item.get("ptz", {}) or {}
+        ptz_cfg = PTZConfig(
+            type=str(p_raw.get("type", "none")).lower(),
+            host=str(p_raw.get("host", "")),
+            port=int(p_raw.get("port", 8899)),
+            username=str(p_raw.get("username", "admin")),
+            password=str(p_raw.get("password", "")),
+            profile_token=p_raw.get("profile_token") or None,
+            ptz_url=p_raw.get("ptz_url") or None,
+            auth_mode=str(p_raw.get("auth_mode", "auto")).lower(),
+            move_mode=str(p_raw.get("move_mode", "continuous")).lower(),
+            speed=float(p_raw.get("speed", 0.5)),
+            step_duration=float(p_raw.get("step_duration", 0.4)),
+            invert_pan=bool(p_raw.get("invert_pan", False)),
+            invert_tilt=bool(p_raw.get("invert_tilt", False)),
+        )
+
+        rec_mode_raw = item.get("recording_mode")
+        rec_mode = RecordingMode(rec_mode_raw) if rec_mode_raw else None
+
+        cam_transport_raw = item.get("rtsp_transport")
+        cam_transport: Optional[str] = None
+        if cam_transport_raw is not None and str(cam_transport_raw).strip():
+            cam_transport = str(cam_transport_raw).strip().lower()
+            if cam_transport not in ("udp", "tcp"):
+                raise ValueError(
+                    f"Unsupported rtsp_transport for {cam_id}: {cam_transport!r} (expected 'udp' or 'tcp')"
+                )
+
+        cameras.append(
+            CameraConfig(
+                id=cam_id,
+                name=cam_name,
+                short_id=short_id,
+                main_rtsp=str(item["main_rtsp"]),
+                sub_rtsp=str(item.get("sub_rtsp") or item["main_rtsp"]),
+                enabled=bool(item.get("enabled", True)),
+                recording_mode=rec_mode,
+                rtsp_transport=cam_transport,
+                armed=bool(item.get("armed", True)),
+                motion=motion_cfg,
+                ptz=ptz_cfg,
+            )
+        )
+
+    return StaSiConfig(
+        app=app_settings,
+        telegram=telegram_settings,
+        recording=recording_settings,
+        storage=storage_settings,
+        cameras=cameras,
+        base_dir=base_dir,
+        health=health_settings,
+    )
+
+
+class RuntimeStateStore:
+    """Persists per-camera runtime overrides (armed, recording_mode, sensitivity) across restarts."""
+
+    def __init__(self, state_file: Path) -> None:
+        self.state_file = state_file
+        self._data: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if self.state_file.exists():
+            try:
+                loaded = json.loads(self.state_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self._data = loaded
+            except Exception:
+                self._data = {}
+
+    def _save(self) -> None:
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
+        tmp.replace(self.state_file)
+
+    def get_camera_state(self, cam_id: str) -> dict[str, Any]:
+        return dict(self._data.get(cam_id, {}))
+
+    def update_camera_state(self, cam_id: str, **kwargs: Any) -> None:
+        entry = self._data.setdefault(cam_id, {})
+        for k, v in kwargs.items():
+            entry[k] = v.value if isinstance(v, Enum) else v
+        self._save()
+
+    def get_app_setting(self, key: str, default: Any = None) -> Any:
+        app_section = self._data.get("_app", {})
+        if isinstance(app_section, dict) and key in app_section:
+            return app_section[key]
+        return default
+
+    def set_app_setting(self, key: str, value: Any) -> None:
+        app_section = self._data.setdefault("_app", {})
+        if not isinstance(app_section, dict):
+            app_section = {}
+            self._data["_app"] = app_section
+        app_section[key] = value.value if isinstance(value, Enum) else value
+        self._save()

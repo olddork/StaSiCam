@@ -1,0 +1,83 @@
+# Copy to config/config.yaml and customize as needed.
+
+app:
+  # Directory on the local SSD for spool, SQLite queue, state, and continuous recordings
+  data_dir: "./data"
+  # Fast RAM disk for rolling pre-motion ring buffer (uses /dev/shm on Linux -> zero SSD wear)
+  # On Windows or systems without /dev/shm, automatically falls back to <data_dir>/ram_buffer
+  ram_buffer_dir: "/dev/shm/stasi"
+  # Path to ffmpeg binary
+  ffmpeg_bin: "ffmpeg"
+  # Logging level: DEBUG, INFO, WARNING, ERROR
+  log_level: "INFO"
+  # Default RTSP transport ("udp" keeps LIVE555 cameras alive via RTCP; "tcp" if behind strict NAT)
+  rtsp_transport: "udp"
+
+health:
+  # Periodically verify cameras are online and send a Telegram alert once a camera stays offline
+  enabled: true
+  check_interval_seconds: 30
+  # Continuous offline duration required before alerting (avoids false alarms on brief Wi-Fi blips)
+  offline_grace_seconds: 120
+  # Grace period after service start before alerting if a camera never came online
+  startup_grace_seconds: 90
+  # Also send a Telegram notice when an alerted camera recovers
+  notify_recovery: true
+
+telegram:
+  # Token and allowed chat IDs are read from .env by default
+  bot_token: "${TELEGRAM_BOT_TOKEN}"
+  allowed_chat_ids: "${TELEGRAM_ALLOWED_CHAT_IDS}"
+  # Send short motion clip directly to Telegram (in addition to snapshot + Drive link)
+  send_clip_in_telegram: true
+  # Max video file size (MB) to send directly via Telegram (Bot API limit is 50 MB)
+  max_telegram_video_mb: 45
+  # Auto-delete bot messages in Telegram after 24 or 48 hours (0 = off; never deletes Drive files)
+  # Also switchable live in Telegram via /autodelete or /menu
+  auto_delete_hours: 0
+
+recording:
+  # Default recording mode for cameras without an explicit override.
+  # Switchable live per camera from the Telegram bot:
+  #   - pre_post   : RAM ring-buffer (pre_seconds before + post_seconds after motion) -> HD clip + snapshot
+  #   - post_only  : Snapshot + post_seconds HD clip only (no idle HD stream, lowest network/CPU)
+  #   - continuous : 24/7 local SSD loop (rolling retention) + motion event snapshots & clips to cloud
+  default_mode: "pre_post"
+  pre_seconds: 6
+  post_seconds: 10
+  # Segment length (seconds) for RAM pre-buffer ring
+  ring_segment_seconds: 2
+  # Continuous 24/7 recording settings (used when a camera is in 'continuous' mode)
+  continuous_segment_seconds: 300
+  max_continuous_gb: 200.0
+  # On-demand manual recording clip duration from Telegram button
+  manual_clip_seconds: 15
+
+storage:
+  # Primary cloud backend: "gdrive" (direct Python API), "local_copy" (e.g. pCloud mount), or "none"
+  backend: "gdrive"
+  # Optional secondary mirror directory (e.g., "/home/user/pCloudDrive/StaSi") or null to disable
+  mirror_dir: null
+
+  gdrive:
+    # OAuth 2.0 client secret JSON downloaded from Google Cloud Console
+    credentials_file: "./secrets/credentials.json"
+    # Generated once by running: python tools/setup_gdrive.py
+    token_file: "./secrets/token.json"
+    # Root folder name in Google Drive (auto-created if root_folder_id is empty)
+    root_folder_name: "StaSi"
+    # Optional explicit folder ID (e.g. an already-shared Drive folder)
+    root_folder_id: "${GDRIVE_ROOT_FOLDER_ID}"
+    # Set true to automatically add "anyone with link can view" permission on uploaded files.
+    # TIP: Leaving this false and sharing the parent "StaSi" folder once in Google Drive is cleaner & safer.
+    share_anyone_with_link: false
+
+  spool:
+    # Keep uploaded files locally in SSD spool for N days (0 = delete immediately after verified upload)
+    retention_days: 7
+    # Hard cap for local spool directory (oldest ALREADY-UPLOADED files are pruned first)
+    max_spool_gb: 50.0
+    # Retry settings for flaky connections
+    initial_retry_seconds: 10
+    max_retry_seconds: 900
+    worker_poll_seconds: 2

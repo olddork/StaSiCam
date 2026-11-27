@@ -1,0 +1,316 @@
+"""Ultra-lightweight motion detection using ffmpeg grayscale pipe + Pillow."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import time
+from dataclasses import dataclass
+from typing import Awaitable, Callable, Optional
+
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+from stasi.camera.recorder import RTSP_SOCKET_TIMEOUT_US, build_rtsp_input_args, stop_ffmpeg_process
+from stasi.config import MotionConfig, Sensitivity
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class MotionResult:
+    triggered: bool
+    changed_percent: float
+    timestamp: float
+
+
+class FrameMotionDetector:
+    """
+    Adaptive background-blending grayscale motion detector using only Pillow.
+    Safe on older x86-64 CPUs without AVX/SSE4.2 (e.g., Intel Pentium SU4100).
+    """
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        sensitivity: Sensitivity = Sensitivity.MEDIUM,
+        exclude_zones: Optional[list[list[float]]] = None,
+        bg_alpha: float = 0.12,
+        warmup_frames: int = 4,
+    ) -> None:
+        self.width = width
+        self.height = height
+        self.sensitivity = sensitivity
+        self.bg_alpha = bg_alpha
+        self.warmup_frames = warmup_frames
+        self._bg: Optional[Image.Image] = None
+        self._frames_seen = 0
+        self._mask: Optional[Image.Image] = self._build_mask(exclude_zones or [])
+        self._active_pixels = self._count_active_pixels()
+
+    def _build_mask(self, exclude_zones: list[list[float]]) -> Optional[Image.Image]:
+        if not exclude_zones:
+            return None
+        mask = Image.new("L", (self.width, self.height), 255)
+        draw = ImageDraw.Draw(mask)
+        for zone in exclude_zones:
+            x1 = max(0, min(self.width, int(zone[0] * self.width)))
+            y1 = max(0, min(self.height, int(zone[1] * self.height)))
+            x2 = max(0, min(self.width, int(zone[2] * self.width)))
+            y2 = max(0, min(self.height, int(zone[3] * self.height)))
+            if x2 > x1 and y2 > y1:
+                draw.rectangle([x1, y1, x2, y2], fill=0)
+        return mask
+
+    def _count_active_pixels(self) -> int:
+        if self._mask is None:
+            return self.width * self.height
+        hist = self._mask.histogram()
+        return max(1, hist[255])
+
+    def reset(self) -> None:
+        self._bg = None
+        self._frames_seen = 0
+
+    def process_raw_frame(self, raw_bytes: bytes, now: Optional[float] = None) -> MotionResult:
+        expected = self.width * self.height
+        if len(raw_bytes) != expected:
+            raise ValueError(f"Expected {expected} bytes, got {len(raw_bytes)}")
+
+        ts = time.time() if now is None else now
+        frame = Image.frombytes("L", (self.width, self.height), raw_bytes)
+        blurred = frame.filter(ImageFilter.BoxBlur(1))
+
+        self._frames_seen += 1
+        if self._bg is None:
+            self._bg = blurred
+            return MotionResult(triggered=False, changed_percent=0.0, timestamp=ts)
+
+        diff = ImageChops.difference(self._bg, blurred)
+        if self._mask is not None:
+            diff = ImageChops.multiply(diff, self._mask)
+
+        pixel_thresh, area_thresh_pct = self.sensitivity.thresholds
+        hist = diff.histogram()
+        changed_pixels = sum(hist[pixel_thresh + 1 :])
+        changed_pct = (changed_pixels / self._active_pixels) * 100.0
+
+        # Slowly adapt background to lighting shifts
+        self._bg = Image.blend(self._bg, blurred, self.bg_alpha)
+
+        if self._frames_seen <= self.warmup_frames:
+            return MotionResult(triggered=False, changed_percent=changed_pct, timestamp=ts)
+
+        triggered = changed_pct >= area_thresh_pct
+        return MotionResult(triggered=triggered, changed_percent=changed_pct, timestamp=ts)
+
+
+class MotionStreamRunner:
+    """Streams low-res grayscale frames from a camera substream via ffmpeg and invokes callback on motion."""
+
+    def __init__(
+        self,
+        cam_id: str,
+        rtsp_url: str,
+        motion_cfg: MotionConfig,
+        ffmpeg_bin: str,
+        on_motion: Callable[[MotionResult], Awaitable[None]],
+        on_status_change: Optional[Callable[[bool], None]] = None,
+        rtsp_transport: str = "udp",
+    ) -> None:
+        self.cam_id = cam_id
+        self.rtsp_url = rtsp_url
+        self.cfg = motion_cfg
+        self.ffmpeg_bin = ffmpeg_bin
+        self.rtsp_transport = (rtsp_transport or "udp").strip().lower()
+        self.on_motion = on_motion
+        self.on_status_change = on_status_change
+
+        self.detector = FrameMotionDetector(
+            width=motion_cfg.width,
+            height=motion_cfg.height,
+            sensitivity=motion_cfg.sensitivity,
+            exclude_zones=motion_cfg.exclude_zones,
+        )
+        self._task: Optional[asyncio.Task[None]] = None
+        self._proc: Optional[asyncio.subprocess.Process] = None
+        self._stop_event = asyncio.Event()
+        self.online = False
+        self.last_frame_ts: float = 0.0
+        self.last_error: str = ""
+        self._suppress_until_ts: float = 0.0
+
+    def set_sensitivity(self, sensitivity: Sensitivity) -> None:
+        self.detector.sensitivity = sensitivity
+
+    async def set_rtsp_transport(self, transport: str) -> None:
+        mode = transport.strip().lower()
+        if mode not in ("udp", "tcp"):
+            raise ValueError(f"Unsupported RTSP transport: {transport!r} (expected 'udp' or 'tcp')")
+        if mode == self.rtsp_transport:
+            return
+        logger.info("[%s] Switching motion RTSP transport: %s -> %s", self.cam_id, self.rtsp_transport, mode)
+        was_running = self._task is not None and not self._task.done()
+        self.rtsp_transport = mode
+        if was_running:
+            await self.stop()
+            self.start()
+
+    def reset_background(self) -> None:
+        self.detector.reset()
+
+    def suppress_for(self, seconds: float) -> None:
+        """Pause detection and continuously re-seed background until `seconds` from now."""
+        self._suppress_until_ts = time.time() + max(0.0, seconds)
+        self.detector.reset()
+
+    def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._stop_event.clear()
+            self._task = asyncio.create_task(self._run_loop(), name=f"motion-{self.cam_id}")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        await stop_ffmpeg_process(self._proc, timeout=3.0)
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        self._set_online(False)
+
+    def _set_online(self, state: bool) -> None:
+        if self.online != state:
+            self.online = state
+            if self.on_status_change:
+                self.on_status_change(state)
+
+    async def _run_loop(self) -> None:
+        frame_size = self.cfg.width * self.cfg.height
+        backoff = 2.0
+
+        while not self._stop_event.is_set():
+            cmd = [
+                self.ffmpeg_bin,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                *build_rtsp_input_args(self.rtsp_transport, RTSP_SOCKET_TIMEOUT_US),
+                "-i",
+                self.rtsp_url,
+                "-an",
+                "-vf",
+                f"fps={self.cfg.fps},scale={self.cfg.width}:{self.cfg.height},format=gray",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "pipe:1",
+            ]
+            logger.debug(
+                "[%s] Starting motion substream pipeline (%dx%d @ %dfps, transport=%s)",
+                self.cam_id,
+                self.cfg.width,
+                self.cfg.height,
+                self.cfg.fps,
+                self.rtsp_transport,
+            )
+            self.detector.reset()
+            got_frames = False
+            started_ts = time.time()
+            err_txt = ""
+            try:
+                self._proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                assert self._proc.stdout is not None
+                # Allow 22s so TCP can ride out a 10-15s Wi-Fi beacon-loss blip on the existing
+                # camera slot instead of killing ffmpeg mid-blip and burning the 2nd RTSP slot.
+                read_timeout = max(22.0, 10.0 / max(1, self.cfg.fps))
+
+                while not self._stop_event.is_set():
+                    try:
+                        raw = await asyncio.wait_for(
+                            self._proc.stdout.readexactly(frame_size),
+                            timeout=read_timeout,
+                        )
+                    except (asyncio.IncompleteReadError, asyncio.TimeoutError):
+                        break
+
+                    got_frames = True
+                    self.last_error = ""
+                    self._set_online(True)
+                    backoff = 2.0
+                    self.last_frame_ts = time.time()
+
+                    if self.last_frame_ts < self._suppress_until_ts:
+                        # Keep resetting until PTZ + RTSP latency + auto-exposure have settled
+                        self.detector.reset()
+                        continue
+
+                    result = self.detector.process_raw_frame(raw, now=self.last_frame_ts)
+                    if result.triggered:
+                        try:
+                            await self.on_motion(result)
+                        except Exception:
+                            logger.exception("[%s] Error in motion callback", self.cam_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                err_txt = str(exc)
+                self.last_error = err_txt
+                logger.warning("[%s] Motion stream error: %s", self.cam_id, exc)
+            finally:
+                if self._stop_event.is_set() or (time.time() - self.last_frame_ts) > 12.0:
+                    self._set_online(False)
+                if self._proc:
+                    if self._proc.returncode is None:
+                        await stop_ffmpeg_process(self._proc, timeout=2.5)
+                    else:
+                        try:
+                            await asyncio.wait_for(self._proc.wait(), timeout=1.0)
+                        except Exception:
+                            pass
+                    if self._proc.stderr:
+                        try:
+                            stderr_bytes = await asyncio.wait_for(self._proc.stderr.read(), timeout=0.5)
+                            decoded = stderr_bytes.decode("utf-8", errors="replace").strip()
+                            if decoded:
+                                err_txt = decoded[-240:]
+                                self.last_error = err_txt
+                        except Exception:
+                            pass
+                self._proc = None
+
+            if not self._stop_event.is_set():
+                ran_for = time.time() - started_ts
+                if got_frames and ran_for >= 45.0:
+                    delay = 3.0
+                    logger.debug("[%s] Substream session refreshed; reconnecting in %.1fs", self.cam_id, delay)
+                else:
+                    if ran_for < 10.0 and "Invalid data" in err_txt:
+                        backoff = max(backoff, 20.0)
+                    else:
+                        backoff = max(backoff, 8.0)
+                    delay = max(6.0, backoff * random.uniform(0.9, 1.15))
+                    if (time.time() - self.last_frame_ts) > 12.0:
+                        self._set_online(False)
+                    suffix = f" ({err_txt})" if err_txt else ""
+                    logger.warning(
+                        "[%s] Substream disconnected; reconnecting in %.1fs%s",
+                        self.cam_id,
+                        delay,
+                        suffix,
+                    )
+                    backoff = min(75.0, backoff * 1.6)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass

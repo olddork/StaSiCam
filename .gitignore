@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Secrets & local configs (keep *.example committed)
+.env
+config/config.yaml
+config/cameras.yaml
+secrets/
+credentials.json
+token.json
+
+# Runtime data & recordings
+data/
+logs/
+*.db
+*.mp4
+*.ts
+*.jpg
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

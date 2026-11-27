@@ -1,0 +1,90 @@
+"""Unit tests for config loading, env substitution, and persistent runtime state."""
+
+from pathlib import Path
+
+import pytest
+
+from stasi.config import RecordingMode, RuntimeStateStore, Sensitivity, load_config
+
+
+def test_load_example_configs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = Path(__file__).resolve().parent.parent
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text(
+        (root / "config" / "config.yaml.example").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (cfg_dir / "cameras.yaml").write_text(
+        (root / "config" / "cameras.yaml.example").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text(
+        "TELEGRAM_BOT_TOKEN=999:TEST_TOKEN\n"
+        "TELEGRAM_ALLOWED_CHAT_IDS=111, 222\n"
+        "CAM_USER=admin\n"
+        "CAM_PASS=admin123\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+    monkeypatch.delenv("CAM_USER", raising=False)
+    monkeypatch.delenv("CAM_PASS", raising=False)
+
+    cfg = load_config(
+        config_path=cfg_dir / "config.yaml",
+        cameras_path=cfg_dir / "cameras.yaml",
+        env_path=tmp_path / ".env",
+    )
+
+    assert cfg.telegram.bot_token == "999:TEST_TOKEN"
+    assert cfg.telegram.allowed_chat_ids == [111, 222]
+    assert cfg.app.rtsp_transport == "udp"
+    assert cfg.health.enabled is True
+    assert cfg.health.check_interval_seconds == 30
+    assert cfg.health.offline_grace_seconds == 120
+    assert cfg.recording.default_mode == RecordingMode.PRE_POST
+    assert len(cfg.cameras) == 3
+    enabled = [c for c in cfg.cameras if c.enabled]
+    assert len(enabled) == 2
+    assert enabled[0].short_id == "lr"
+    assert enabled[1].short_id == "hall"
+    assert "admin:admin123@" in enabled[0].main_rtsp
+    assert enabled[0].ptz.password == "admin123"
+
+
+def test_derive_short_id_when_omitted(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text("app:\n  data_dir: ./data\n", encoding="utf-8")
+    (cfg_dir / "cameras.yaml").write_text(
+        "cameras:\n"
+        "  - id: cam1\n"
+        "    name: Wintergarten\n"
+        "    main_rtsp: rtsp://127.0.0.1/0\n"
+        "  - id: cam2\n"
+        "    name: Office\n"
+        "    main_rtsp: rtsp://127.0.0.1/1\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_dir / "config.yaml", cfg_dir / "cameras.yaml", env_path=None)
+    assert cfg.cameras[0].short_id == "wg"
+    assert cfg.cameras[1].short_id == "off"
+
+
+def test_runtime_state_store_roundtrip(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    store = RuntimeStateStore(state_file)
+    store.update_camera_state(
+        "cam1",
+        armed=False,
+        recording_mode=RecordingMode.CONTINUOUS,
+        sensitivity=Sensitivity.HIGH,
+    )
+
+    reloaded = RuntimeStateStore(state_file)
+    cam_state = reloaded.get_camera_state("cam1")
+    assert cam_state["armed"] is False
+    assert cam_state["recording_mode"] == "continuous"
+    assert cam_state["sensitivity"] == "high"

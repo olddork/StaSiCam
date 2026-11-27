@@ -1,0 +1,117 @@
+# Copy to config/cameras.yaml and enter your cameras' static LAN IPs.
+# Adding a 3rd camera or a different brand later is just adding another entry below.
+
+cameras:
+  - id: "cam1"
+    # Short recognizable handle for slash commands (e.g. /mute lr 30) — also changeable live via /camid
+    short_id: "lr"
+    name: "Living Room"
+    enabled: true
+    # Main HD stream (used for snapshots & -c copy clip recording)
+    main_rtsp: "rtsp://${CAM_USER}:${CAM_PASS}@192.168.178.51:554/live/ch00_0"
+    # Low-res substream (used for low-CPU 2 FPS motion detection)
+    sub_rtsp: "rtsp://${CAM_USER}:${CAM_PASS}@192.168.178.51:554/live/ch00_1"
+    # Optional override: "pre_post", "post_only", or "continuous" (defaults to config.yaml)
+    recording_mode: null
+    armed: true
+
+    motion:
+      enabled: true
+      fps: 2
+      # Downscaled grayscale frame size for ultra-low CPU on older laptops
+      width: 160
+      height: 90
+      # Sensitivity preset: "low", "medium", or "high" (switchable in Telegram)
+      sensitivity: "medium"
+      # Minimum seconds between motion alerts from this camera
+      cooldown_seconds: 30
+      # Ignore motion for N seconds after a PTZ move so panning doesn't self-trigger
+      ptz_settle_seconds: 4
+      # Optional normalized exclusion zones [x1, y1, x2, y2] in 0.0..1.0 (e.g. a window or TV)
+      exclude_zones: []
+
+    ptz:
+      # Supported types: "onvif_soap", "none"
+      type: "onvif_soap"
+      host: "192.168.178.51"
+      port: 8899
+      username: "${CAM_USER}"
+      password: "${CAM_PASS}"
+      # Leave profile_token / ptz_url null to auto-discover on first use
+      profile_token: null
+      ptz_url: null
+      # "auto", "wsse", or "none"
+      auth_mode: "auto"
+      # "continuous" (ContinuousMove + Stop) or "relative"
+      move_mode: "continuous"
+      speed: 0.5
+      step_duration: 0.4
+      invert_pan: false
+      invert_tilt: false
+
+  - id: "cam2"
+    short_id: "hall"
+    name: "Hallway"
+    enabled: true
+    main_rtsp: "rtsp://${CAM_USER}:${CAM_PASS}@192.168.178.52:554/live/ch00_0"
+    sub_rtsp: "rtsp://${CAM_USER}:${CAM_PASS}@192.168.178.52:554/live/ch00_1"
+    recording_mode: null
+    armed: true
+
+    motion:
+      enabled: true
+      fps: 2
+      width: 160
+      height: 90
+      sensitivity: "medium"
+      cooldown_seconds: 30
+      ptz_settle_seconds: 4
+      exclude_zones: []
+
+    ptz:
+      type: "onvif_soap"
+      host: "192.168.178.52"
+      port: 8899
+      username: "${CAM_USER}"
+      password: "${CAM_PASS}"
+      profile_token: null
+      ptz_url: null
+      auth_mode: "auto"
+      move_mode: "continuous"
+      speed: 0.5
+      step_duration: 0.4
+      invert_pan: false
+      invert_tilt: false
+
+  # Example 3rd camera (disabled until you add it) — works for Jooan/Cam720 or any RTSP camera:
+  - id: "cam3"
+    short_id: "ent"
+    name: "Entrance"
+    enabled: false
+    main_rtsp: "rtsp://${CAM_USER}:${CAM_PASS}@192.168.178.53:554/live/ch00_0"
+    sub_rtsp: "rtsp://${CAM_USER}:${CAM_PASS}@192.168.178.53:554/live/ch00_1"
+    recording_mode: null
+    armed: true
+    motion:
+      enabled: true
+      fps: 2
+      width: 160
+      height: 90
+      sensitivity: "medium"
+      cooldown_seconds: 30
+      ptz_settle_seconds: 4
+      exclude_zones: []
+    ptz:
+      type: "onvif_soap"
+      host: "192.168.178.53"
+      port: 8899
+      username: "${CAM_USER}"
+      password: "${CAM_PASS}"
+      profile_token: null
+      ptz_url: null
+      auth_mode: "auto"
+      move_mode: "continuous"
+      speed: 0.5
+      step_duration: 0.4
+      invert_pan: false
+      invert_tilt: false
