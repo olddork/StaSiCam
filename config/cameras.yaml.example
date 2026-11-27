@@ -24,7 +24,7 @@ cameras:
       # Sensitivity preset: "low", "medium", or "high" (switchable in Telegram)
       sensitivity: "medium"
       # Minimum seconds between motion alerts from this camera
-      cooldown_seconds: 30
+      cooldown_seconds: 5
       # Ignore motion for N seconds after a PTZ move so panning doesn't self-trigger
       ptz_settle_seconds: 4
       # Optional normalized exclusion zones [x1, y1, x2, y2] in 0.0..1.0 (e.g. a window or TV)
@@ -64,7 +64,7 @@ cameras:
       width: 160
       height: 90
       sensitivity: "medium"
-      cooldown_seconds: 30
+      cooldown_seconds: 5
       ptz_settle_seconds: 4
       exclude_zones: []
 
@@ -98,7 +98,7 @@ cameras:
       width: 160
       height: 90
       sensitivity: "medium"
-      cooldown_seconds: 30
+      cooldown_seconds: 5
       ptz_settle_seconds: 4
       exclude_zones: []
     ptz:

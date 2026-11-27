@@ -44,7 +44,10 @@ recording:
   #   - continuous : 24/7 local SSD loop (rolling retention) + motion event snapshots & clips to cloud
   default_mode: "pre_post"
   pre_seconds: 6
+  # Quiet tail (seconds of calm after the last detected motion before closing a clip)
   post_seconds: 10
+  # Hard safety cap (seconds) for a single motion clip when movement continues non-stop
+  max_clip_seconds: 60
   # Segment length (seconds) for RAM pre-buffer ring
   ring_segment_seconds: 2
   # Continuous 24/7 recording settings (used when a camera is in 'continuous' mode)

@@ -38,11 +38,20 @@ class Sensitivity(str, Enum):
 
     @property
     def thresholds(self) -> tuple[int, float]:
-        """Returns (pixel_diff_threshold 0..255, changed_area_percent)."""
+        """Returns (pixel_diff_threshold 0..255, changed_area_percent) to START an event."""
         return {
             Sensitivity.LOW: (35, 3.0),
             Sensitivity.MEDIUM: (25, 1.5),
             Sensitivity.HIGH: (18, 0.7),
+        }[self]
+
+    @property
+    def sustain_thresholds(self) -> tuple[int, float]:
+        """Gentler hysteresis thresholds used ONLY to keep an already-active clip recording."""
+        return {
+            Sensitivity.LOW: (25, 1.2),
+            Sensitivity.MEDIUM: (20, 0.7),
+            Sensitivity.HIGH: (16, 0.4),
         }[self]
 
 
@@ -114,6 +123,7 @@ class RecordingSettings:
     default_mode: RecordingMode = RecordingMode.PRE_POST
     pre_seconds: int = 6
     post_seconds: int = 10
+    max_clip_seconds: int = 60
     ring_segment_seconds: int = 2
     continuous_segment_seconds: int = 300
     max_continuous_gb: float = 200.0
@@ -153,7 +163,7 @@ class MotionConfig:
     width: int = 160
     height: int = 90
     sensitivity: Sensitivity = Sensitivity.MEDIUM
-    cooldown_seconds: int = 30
+    cooldown_seconds: int = 5
     ptz_settle_seconds: int = 6
     exclude_zones: list[list[float]] = field(default_factory=list)
 
@@ -308,10 +318,12 @@ def load_config(
     )
 
     rec_raw = raw_cfg.get("recording", {})
+    post_sec = max(1, int(rec_raw.get("post_seconds", 10)))
     recording_settings = RecordingSettings(
         default_mode=RecordingMode(rec_raw.get("default_mode", "pre_post")),
-        pre_seconds=int(rec_raw.get("pre_seconds", 6)),
-        post_seconds=int(rec_raw.get("post_seconds", 10)),
+        pre_seconds=max(0, int(rec_raw.get("pre_seconds", 6))),
+        post_seconds=post_sec,
+        max_clip_seconds=max(post_sec, int(rec_raw.get("max_clip_seconds", 60))),
         ring_segment_seconds=max(1, int(rec_raw.get("ring_segment_seconds", 2))),
         continuous_segment_seconds=max(30, int(rec_raw.get("continuous_segment_seconds", 300))),
         max_continuous_gb=float(rec_raw.get("max_continuous_gb", 200.0)),
@@ -365,7 +377,7 @@ def load_config(
             width=max(32, int(m_raw.get("width", 160))),
             height=max(24, int(m_raw.get("height", 90))),
             sensitivity=Sensitivity(m_raw.get("sensitivity", "medium")),
-            cooldown_seconds=max(1, int(m_raw.get("cooldown_seconds", 30))),
+            cooldown_seconds=max(0, int(m_raw.get("cooldown_seconds", 5))),
             ptz_settle_seconds=max(0, int(m_raw.get("ptz_settle_seconds", 4))),
             exclude_zones=[
                 [float(c) for c in zone]

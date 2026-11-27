@@ -22,6 +22,7 @@ class MotionResult:
     triggered: bool
     changed_percent: float
     timestamp: float
+    sustained: bool = False
 
 
 class FrameMotionDetector:
@@ -92,18 +93,30 @@ class FrameMotionDetector:
             diff = ImageChops.multiply(diff, self._mask)
 
         pixel_thresh, area_thresh_pct = self.sensitivity.thresholds
+        sustain_pixel_thresh, sustain_area_pct = self.sensitivity.sustain_thresholds
         hist = diff.histogram()
         changed_pixels = sum(hist[pixel_thresh + 1 :])
         changed_pct = (changed_pixels / self._active_pixels) * 100.0
+
+        sustain_pixels = sum(hist[sustain_pixel_thresh + 1 :])
+        sustain_pct = (sustain_pixels / self._active_pixels) * 100.0
 
         # Slowly adapt background to lighting shifts
         self._bg = Image.blend(self._bg, blurred, self.bg_alpha)
 
         if self._frames_seen <= self.warmup_frames:
-            return MotionResult(triggered=False, changed_percent=changed_pct, timestamp=ts)
+            return MotionResult(
+                triggered=False, changed_percent=changed_pct, timestamp=ts, sustained=False
+            )
 
         triggered = changed_pct >= area_thresh_pct
-        return MotionResult(triggered=triggered, changed_percent=changed_pct, timestamp=ts)
+        sustained = triggered or (sustain_pct >= sustain_area_pct)
+        return MotionResult(
+            triggered=triggered,
+            changed_percent=changed_pct,
+            timestamp=ts,
+            sustained=sustained,
+        )
 
 
 class MotionStreamRunner:
@@ -256,7 +269,7 @@ class MotionStreamRunner:
                         continue
 
                     result = self.detector.process_raw_frame(raw, now=self.last_frame_ts)
-                    if result.triggered:
+                    if result.triggered or result.sustained:
                         try:
                             await self.on_motion(result)
                         except Exception:

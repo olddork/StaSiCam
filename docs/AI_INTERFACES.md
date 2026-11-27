@@ -167,7 +167,7 @@ All Telegram UI lives in `src/stasi/bot/telegram_bot.py`:
   - `AppSettings(data_dir, ram_buffer_dir, ffmpeg_bin, log_level, rtsp_transport)` — `.resolved_ram_buffer_dir() -> Path` (uses `/dev/shm/stasi` on POSIX if writable, else `<data_dir>/ram_buffer`).
   - `HealthSettings(enabled, check_interval_seconds, offline_grace_seconds, startup_grace_seconds, notify_recovery)`.
   - `TelegramSettings(bot_token, allowed_chat_ids, send_clip_in_telegram, max_telegram_video_mb, auto_delete_hours)`.
-  - `RecordingSettings(default_mode, pre_seconds, post_seconds, ring_segment_seconds, continuous_segment_seconds, max_continuous_gb, manual_clip_seconds)`.
+  - `RecordingSettings(default_mode, pre_seconds, post_seconds, max_clip_seconds, ring_segment_seconds, continuous_segment_seconds, max_continuous_gb, manual_clip_seconds)`.
   - `StorageSettings(backend, mirror_dir, gdrive: GDriveSettings, spool: SpoolSettings)`.
   - `CameraConfig(id, name, main_rtsp, sub_rtsp, short_id, enabled, recording_mode, rtsp_transport, armed, motion: MotionConfig, ptz: PTZConfig)`.
 - **Functions & Classes:**

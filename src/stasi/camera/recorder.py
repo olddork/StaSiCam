@@ -97,6 +97,53 @@ async def stop_ffmpeg_process(proc: Optional[asyncio.subprocess.Process], timeou
             pass
 
 
+async def _stop_ffmpeg_gracefully(proc: Optional[asyncio.subprocess.Process], timeout: float = 6.0) -> None:
+    """
+    Requests a clean MP4 finalization (+faststart moov write + RTSP TEARDOWN) by sending 'q'
+    to ffmpeg's stdin, falling back to SIGINT/SIGTERM only if stdin does not close it in time.
+    """
+    if not proc or proc.returncode is not None:
+        return
+    if proc.stdin is not None:
+        try:
+            proc.stdin.write(b"q\n")
+            await proc.stdin.drain()
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+            return
+        except asyncio.TimeoutError:
+            pass
+        except Exception:
+            if proc.returncode is not None:
+                return
+    await stop_ffmpeg_process(proc, timeout=3.0)
+
+
+def _is_valid_mp4(path: Path) -> bool:
+    """Verifies an MP4 file exists, is non-trivial, and contains a finalized 'moov' atom."""
+    try:
+        if not path.exists():
+            return False
+        size = path.stat().st_size
+        if size <= 1024:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(min(size, 65536))
+            if b"moov" in head:
+                return True
+            if size > 65536:
+                fh.seek(max(0, size - 65536))
+                tail = fh.read(65536)
+                if b"moov" in tail:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _is_rtsp_server_rejection(err: str) -> bool:
     """True when the camera's RTSP server (:554) rejected or timed out the connection itself."""
     low = err.lower()
@@ -485,7 +532,7 @@ class CameraRecorder:
             "-y",
             str(output_path),
         ]
-        rc, err = await _run_ffmpeg(cmd, timeout=45.0)
+        rc, err = await _run_ffmpeg(cmd, timeout=60.0)
         if rc == 0 and output_path.exists() and output_path.stat().st_size > 1024:
             return True
         logger.warning("[%s] TS concat failed (rc=%s): %s", self.cam.id, rc, err[-240:])
@@ -589,14 +636,28 @@ class CameraRecorder:
         snap_path: Path,
         clip_path: Path,
         duration_seconds: Optional[int] = None,
+        max_duration_seconds: Optional[int] = None,
+        last_motion_ts_fn: Optional[Callable[[], float]] = None,
     ) -> Callable[[], Awaitable[Path]]:
         """
         Captures BOTH the instant HD JPEG snapshot and the post-motion MP4 clip over ONE single
-        RTSP connection (`ffmpeg` dual-output). Eliminates the Slot-2 teardown race between
-        `capture_snapshot()` and `record_direct_clip()`, cuts `:554` connections in half, and
-        starts the video clip at the exact same first keyframe as the snapshot.
+        RTSP connection (`ffmpeg` dual-output). When `last_motion_ts_fn` is supplied, keeps
+        recording until `duration_seconds` of quiet after the latest motion (up to
+        `max_duration_seconds`) and stops `ffmpeg` cleanly via `'q'` on stdin.
         """
-        dur = self.settings.post_seconds if duration_seconds is None else duration_seconds
+        tail_dur = self.settings.post_seconds if duration_seconds is None else duration_seconds
+        use_dynamic_stop = last_motion_ts_fn is not None
+        if use_dynamic_stop or max_duration_seconds is not None:
+            raw_max = self.settings.max_clip_seconds if max_duration_seconds is None else max_duration_seconds
+            max_dur = max(tail_dur, raw_max)
+        else:
+            max_dur = tail_dur
+
+        if self._last_direct_rtsp_close_ts > 0.0:
+            since_close = time.monotonic() - self._last_direct_rtsp_close_ts
+            if 0.0 <= since_close < 1.5:
+                await asyncio.sleep(1.5 - since_close)
+
         snap_path.parent.mkdir(parents=True, exist_ok=True)
         clip_path.parent.mkdir(parents=True, exist_ok=True)
         snap_tmp = snap_path.with_suffix(".part.jpg")
@@ -605,9 +666,10 @@ class CameraRecorder:
         except OSError:
             pass
 
+        stdin_flags = [] if use_dynamic_stop else ["-nostdin"]
         cmd = [
             self.ffmpeg_bin,
-            "-nostdin",
+            *stdin_flags,
             "-hide_banner",
             "-loglevel",
             "error",
@@ -627,7 +689,7 @@ class CameraRecorder:
             "-y",
             str(snap_tmp),
             "-t",
-            str(dur),
+            str(max_dur),
             "-map",
             "0:v:0",
             "-map",
@@ -646,7 +708,7 @@ class CameraRecorder:
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE if use_dynamic_stop else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -677,7 +739,7 @@ class CameraRecorder:
         if not snap_ready:
             err_txt = ""
             if proc.returncode is None:
-                await stop_ffmpeg_process(proc, timeout=2.5)
+                await _stop_ffmpeg_gracefully(proc, timeout=2.5)
                 err_txt = "ffmpeg timed out after 12.0s waiting for initial keyframe"
             elif proc.stderr:
                 try:
@@ -693,17 +755,54 @@ class CameraRecorder:
                 pass
             raise RuntimeError(f"[{self.cam.id}] Snapshot failed: {err_txt or f'rc={proc.returncode}'}")
 
+        clip_start_ts = time.time()
+
         async def _finish_clip() -> Path:
+            stopped_dynamically = False
             try:
-                _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=dur + 20.0)
-                rc = proc.returncode or 0
-                err = stderr_bytes.decode("utf-8", errors="replace").strip()
+                if last_motion_ts_fn is not None:
+                    hard_stop_ts = clip_start_ts + max_dur
+                    safety_deadline_ts = hard_stop_ts + 20.0
+                    while proc.returncode is None:
+                        now = time.time()
+                        if now >= safety_deadline_ts:
+                            await stop_ffmpeg_process(proc, timeout=2.5)
+                            return_err = f"ffmpeg clip timed out after {max_dur + 20.0:.1f}s"
+                            raise RuntimeError(f"[{self.cam.id}] Direct clip recording failed: {return_err}")
+                        latest_motion = max(clip_start_ts, last_motion_ts_fn())
+                        quiet_target_ts = min(
+                            hard_stop_ts,
+                            max(clip_start_ts + tail_dur, latest_motion + tail_dur),
+                        )
+                        if now >= quiet_target_ts:
+                            stopped_dynamically = True
+                            await _stop_ffmpeg_gracefully(proc, timeout=6.0)
+                            break
+                        wait_sec = min(0.5, max(0.05, quiet_target_ts - now))
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=wait_sec)
+                            break
+                        except asyncio.TimeoutError:
+                            pass
+
+                    stderr_bytes = b""
+                    if proc.stderr is not None:
+                        try:
+                            stderr_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=2.0)
+                        except Exception:
+                            pass
+                    rc = 0 if proc.returncode == 0 else (proc.returncode if proc.returncode is not None else -1)
+                    err = stderr_bytes.decode("utf-8", errors="replace").strip()
+                else:
+                    _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=max_dur + 20.0)
+                    rc = proc.returncode or 0
+                    err = stderr_bytes.decode("utf-8", errors="replace").strip()
             except asyncio.TimeoutError:
                 await stop_ffmpeg_process(proc, timeout=2.5)
                 rc = -1
-                err = f"ffmpeg clip timed out after {dur + 20.0:.1f}s"
+                err = f"ffmpeg clip timed out after {max_dur + 20.0:.1f}s"
             except asyncio.CancelledError:
-                await stop_ffmpeg_process(proc, timeout=2.5)
+                await _stop_ffmpeg_gracefully(proc, timeout=2.5)
                 raise
             finally:
                 self._last_direct_rtsp_close_ts = time.monotonic()
@@ -712,28 +811,53 @@ class CameraRecorder:
                 except OSError:
                     pass
 
-            if rc == 0 and clip_path.exists() and clip_path.stat().st_size > 1024:
+            clip_ok = (
+                rc == 0 and clip_path.exists() and clip_path.stat().st_size > 1024
+            ) or (stopped_dynamically and rc == 255 and _is_valid_mp4(clip_path))
+            if clip_ok:
+                elapsed = max(0.0, time.time() - clip_start_ts)
+                logger.info(
+                    "[%s] Motion clip finalized (%.1fs, post_only -> %s)",
+                    self.cam.id,
+                    elapsed,
+                    clip_path.name,
+                )
                 return clip_path
             raise RuntimeError(f"[{self.cam.id}] Direct clip recording failed: {err or f'rc={rc}'}")
 
         return _finish_clip
 
-    async def record_direct_clip(self, output_path: Path, duration_seconds: int) -> Path:
+    async def record_direct_clip(
+        self,
+        output_path: Path,
+        duration_seconds: int,
+        max_duration_seconds: Optional[int] = None,
+        last_motion_ts_fn: Optional[Callable[[], float]] = None,
+    ) -> Path:
         """Record an HD MP4 clip directly via -c:v copy (zero video re-encoding)."""
         output_path.parent.mkdir(parents=True, exist_ok=True)
         # If a direct RTSP session (e.g. cold-ring snapshot) just closed <1.5s ago, let LIVE555 finish freeing Slot 2
-        since_close = time.monotonic() - self._last_direct_rtsp_close_ts
-        if 0.0 <= since_close < 1.5:
-            await asyncio.sleep(1.5 - since_close)
+        if self._last_direct_rtsp_close_ts > 0.0:
+            since_close = time.monotonic() - self._last_direct_rtsp_close_ts
+            if 0.0 <= since_close < 1.5:
+                await asyncio.sleep(1.5 - since_close)
         urls = [self.cam.main_rtsp]
         if self.cam.sub_rtsp != self.cam.main_rtsp:
             urls.append(self.cam.sub_rtsp)
 
+        use_dynamic_stop = last_motion_ts_fn is not None
+        max_dur = (
+            max(duration_seconds, self.settings.max_clip_seconds if max_duration_seconds is None else max_duration_seconds)
+            if (use_dynamic_stop or max_duration_seconds is not None)
+            else duration_seconds
+        )
+
         last_err = ""
         for url in urls:
+            stdin_flags = [] if use_dynamic_stop else ["-nostdin"]
             cmd = [
                 self.ffmpeg_bin,
-                "-nostdin",
+                *stdin_flags,
                 "-hide_banner",
                 "-loglevel",
                 "error",
@@ -743,7 +867,7 @@ class CameraRecorder:
                 "-i",
                 url,
                 "-t",
-                str(duration_seconds),
+                str(max_dur),
                 "-map",
                 "0:v:0",
                 "-map",
@@ -759,10 +883,63 @@ class CameraRecorder:
                 "-y",
                 str(output_path),
             ]
-            rc, err = await _run_ffmpeg(cmd, timeout=duration_seconds + 20.0)
-            self._last_direct_rtsp_close_ts = time.monotonic()
-            if rc == 0 and output_path.exists() and output_path.stat().st_size > 1024:
-                return output_path
+            if not use_dynamic_stop:
+                rc, err = await _run_ffmpeg(cmd, timeout=max_dur + 20.0)
+                self._last_direct_rtsp_close_ts = time.monotonic()
+                if rc == 0 and output_path.exists() and output_path.stat().st_size > 1024:
+                    return output_path
+            else:
+                clip_start_ts = time.time()
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stopped_dynamically = False
+                try:
+                    hard_stop_ts = clip_start_ts + max_dur
+                    safety_deadline_ts = hard_stop_ts + 20.0
+                    while proc.returncode is None:
+                        now = time.time()
+                        if now >= safety_deadline_ts:
+                            await stop_ffmpeg_process(proc, timeout=2.5)
+                            break
+                        assert last_motion_ts_fn is not None
+                        latest_motion = max(clip_start_ts, last_motion_ts_fn())
+                        quiet_target_ts = min(
+                            hard_stop_ts,
+                            max(clip_start_ts + duration_seconds, latest_motion + duration_seconds),
+                        )
+                        if now >= quiet_target_ts:
+                            stopped_dynamically = True
+                            await _stop_ffmpeg_gracefully(proc, timeout=6.0)
+                            break
+                        wait_sec = min(0.5, max(0.05, quiet_target_ts - now))
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=wait_sec)
+                            break
+                        except asyncio.TimeoutError:
+                            pass
+                    stderr_bytes = b""
+                    if proc.stderr is not None:
+                        try:
+                            stderr_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=2.0)
+                        except Exception:
+                            pass
+                    rc = 0 if proc.returncode == 0 else (proc.returncode if proc.returncode is not None else -1)
+                    err = stderr_bytes.decode("utf-8", errors="replace").strip()
+                except asyncio.CancelledError:
+                    await _stop_ffmpeg_gracefully(proc, timeout=2.5)
+                    raise
+                finally:
+                    self._last_direct_rtsp_close_ts = time.monotonic()
+
+                if (rc == 0 and output_path.exists() and output_path.stat().st_size > 1024) or (
+                    stopped_dynamically and rc == 255 and _is_valid_mp4(output_path)
+                ):
+                    return output_path
+
             last_err = err
             if _is_rtsp_server_rejection(err):
                 break
@@ -780,14 +957,28 @@ class CameraRecorder:
                 return clip
         return await self.record_direct_clip(output_path, duration_seconds)
 
-    async def record_motion_clip(self, output_path: Path) -> Path:
+    async def record_motion_clip(
+        self,
+        output_path: Path,
+        last_motion_ts_fn: Optional[Callable[[], float]] = None,
+    ) -> Path:
         """Record a motion event clip according to the active recording mode."""
         if self._mode in (RecordingMode.PRE_POST, RecordingMode.CONTINUOUS):
-            clip = await self._capture_pre_post_clip(output_path)
+            clip = (
+                await self._capture_pre_post_clip(output_path, last_motion_ts_fn=last_motion_ts_fn)
+                if last_motion_ts_fn is not None
+                else await self._capture_pre_post_clip(output_path)
+            )
             if clip is not None:
                 return clip
             logger.info("[%s] Ring buffer not warm/live; falling back to direct post-clip", self.cam.id)
 
+        if last_motion_ts_fn is not None:
+            return await self.record_direct_clip(
+                output_path,
+                self.settings.post_seconds,
+                last_motion_ts_fn=last_motion_ts_fn,
+            )
         return await self.record_direct_clip(output_path, self.settings.post_seconds)
 
     def _select_pre_segments(
@@ -836,12 +1027,23 @@ class CameraRecorder:
         output_path: Path,
         pre_seconds_override: Optional[int] = None,
         post_seconds_override: Optional[int] = None,
+        max_post_seconds_override: Optional[int] = None,
+        last_motion_ts_fn: Optional[Callable[[], float]] = None,
     ) -> Optional[Path]:
         if not self.ring_dir.exists():
             return None
 
         pre_sec = self.settings.pre_seconds if pre_seconds_override is None else pre_seconds_override
         post_sec = self.settings.post_seconds if post_seconds_override is None else post_seconds_override
+        if last_motion_ts_fn is not None or max_post_seconds_override is not None:
+            raw_max = (
+                self.settings.max_clip_seconds
+                if max_post_seconds_override is None
+                else max_post_seconds_override
+            )
+            max_post_sec = max(post_sec, raw_max)
+        else:
+            max_post_sec = post_sec
 
         trigger_ts = time.time()
         pre_segments = self._select_pre_segments(
@@ -865,15 +1067,27 @@ class CameraRecorder:
                     continue
 
             last_pre_name = pre_segments[-1][1].name
-            target_end_ts = trigger_ts + post_sec
-            # Allow up to one full camera GOP (~8.5s) past post_seconds so the final keyframe closes
-            deadline_ts = target_end_ts + 8.5
             post_copied = 0
+            max_copied_mtime = 0.0
+            last_seg_arrival_ts = trigger_ts
 
-            while time.time() < deadline_ts:
+            while True:
+                latest_motion = (
+                    trigger_ts
+                    if last_motion_ts_fn is None
+                    else max(trigger_ts, last_motion_ts_fn())
+                )
+                target_end_ts = min(
+                    trigger_ts + max_post_sec,
+                    max(trigger_ts + post_sec, latest_motion + post_sec),
+                )
+                # Allow up to one full camera GOP (~8.5s) past target_end_ts so the final keyframe closes
+                if time.time() >= (target_end_ts + 8.5):
+                    break
+
                 await asyncio.sleep(0.5)
+                now = time.time()
                 candidates = self._sorted_completed_segments()
-                newest_copied_mtime = 0.0
                 for mtime, src in candidates:
                     if src.name in seen_names:
                         continue
@@ -887,11 +1101,27 @@ class CameraRecorder:
                         copied_files.append(dst)
                         seen_names.add(src.name)
                         post_copied += 1
-                        newest_copied_mtime = max(newest_copied_mtime, mtime)
+                        max_copied_mtime = max(max_copied_mtime, mtime)
+                        last_seg_arrival_ts = now
                     except OSError:
                         continue
 
-                if newest_copied_mtime >= target_end_ts:
+                # Re-evaluate target_end_ts in case motion arrived during sleep
+                latest_motion = (
+                    trigger_ts
+                    if last_motion_ts_fn is None
+                    else max(trigger_ts, last_motion_ts_fn())
+                )
+                target_end_ts = min(
+                    trigger_ts + max_post_sec,
+                    max(trigger_ts + post_sec, latest_motion + post_sec),
+                )
+                if max_copied_mtime >= target_end_ts and (
+                    last_motion_ts_fn is None or now >= target_end_ts
+                ):
+                    break
+                # Fast-fail if ring stalled right at trigger even though substream still sees motion
+                if post_copied == 0 and (now - last_seg_arrival_ts) >= (post_sec + 8.5):
                     break
 
             if post_copied == 0:
@@ -902,6 +1132,12 @@ class CameraRecorder:
                 return None
 
             if await self._concat_ts_files(copied_files, output_path):
+                logger.info(
+                    "[%s] Motion clip finalized (%d segments, ring -> %s)",
+                    self.cam.id,
+                    len(copied_files),
+                    output_path.name,
+                )
                 return output_path
             return None
 

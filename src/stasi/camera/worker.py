@@ -103,6 +103,7 @@ class CameraWorker:
         )
 
         self._last_alert_ts: float = 0.0
+        self._active_motion_ts: float = 0.0
         self._muted_until_ts: float = saved_mute if saved_mute > time.time() else 0.0
         self._ptz_suppress_until_ts: float = 0.0
         self._handling_event = False
@@ -304,11 +305,16 @@ class CameraWorker:
         if now_ts < self._ptz_suppress_until_ts:
             return
         if self._handling_event:
+            if result.triggered or result.sustained:
+                self._active_motion_ts = max(self._active_motion_ts, now_ts)
+            return
+        if not result.triggered:
             return
         if (now_ts - self._last_alert_ts) < self.cfg.motion.cooldown_seconds:
             return
 
         self._handling_event = True
+        self._active_motion_ts = now_ts
         self._last_alert_ts = now_ts
         dt = datetime.datetime.now()
         self.last_motion_dt = dt
@@ -322,9 +328,14 @@ class CameraWorker:
         try:
             snap_path = self._event_file_path(kind="motion", ext="jpg", now=dt)
             clip_path = self._event_file_path(kind="motion", ext="mp4", now=dt)
+            motion_ts_fn = lambda: self._active_motion_ts
 
             if self.recording_mode == RecordingMode.POST_ONLY:
-                finish_clip = await self.recorder.start_post_only_event(snap_path, clip_path)
+                finish_clip = await self.recorder.start_post_only_event(
+                    snap_path,
+                    clip_path,
+                    last_motion_ts_fn=motion_ts_fn,
+                )
 
                 async def _record_clip_safe() -> Optional[Path]:
                     try:
@@ -333,17 +344,22 @@ class CameraWorker:
                         logger.exception("[%s] Failed recording motion clip", self.id)
                         return None
                     finally:
+                        self._last_alert_ts = time.time()
                         self._handling_event = False
             else:
                 await self.recorder.capture_snapshot(snap_path, prefer_ring=True)
 
                 async def _record_clip_safe() -> Optional[Path]:
                     try:
-                        return await self.recorder.record_motion_clip(clip_path)
+                        return await self.recorder.record_motion_clip(
+                            clip_path,
+                            last_motion_ts_fn=motion_ts_fn,
+                        )
                     except Exception:
                         logger.exception("[%s] Failed recording motion clip", self.id)
                         return None
                     finally:
+                        self._last_alert_ts = time.time()
                         self._handling_event = False
 
             clip_task = asyncio.create_task(
@@ -360,5 +376,6 @@ class CameraWorker:
             )
             await self.on_motion_alert(event)
         except Exception:
+            self._last_alert_ts = time.time()
             self._handling_event = False
             logger.exception("[%s] Failed handling motion event", self.id)

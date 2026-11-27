@@ -283,3 +283,208 @@ async def test_post_only_single_session_captures_snapshot_then_clip(tmp_path: Pa
         assert final_clip == clip_path
         assert clip_path.exists()
         assert len(spawned_cmds) == 1
+
+
+@pytest.mark.asyncio
+async def test_post_only_dynamic_motion_extends_until_quiet_and_sends_q(tmp_path: Path) -> None:
+    rec = _make_recorder(tmp_path, pre=4, post=2)
+    rec._mode = RecordingMode.POST_ONLY
+    snap_path = tmp_path / "dyn_snap.jpg"
+    clip_path = tmp_path / "dyn_clip.mp4"
+
+    clock = [1000.0]
+    latest_motion = [1000.0]
+    stdin_writes: list[bytes] = []
+    spawned_cmds: list[tuple[str, ...]] = []
+
+    class FakeStdin:
+        def write(self, data: bytes) -> None:
+            stdin_writes.append(data)
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class FakeDynProc:
+        def __init__(self, snap_tmp: Path, out_clip: Path) -> None:
+            self.returncode: int | None = None
+            self.stdin = FakeStdin()
+            self.stderr = asyncio.StreamReader()
+            self._out_clip = out_clip
+            snap_tmp.write_bytes(b"\xff\xd8" + (b"\x00" * 400) + b"\xff\xd9")
+
+        async def wait(self) -> int:
+            # Advance simulated clock; once 'q' was written to stdin, finalize clip cleanly
+            if stdin_writes:
+                self._out_clip.write_bytes(b"\x00\x00\x00\x18ftypmp42moov" + (b"V" * 2048))
+                self.returncode = 0
+                self.stderr.feed_eof()
+                return 0
+            clock[0] += 1.0
+            # Simulate ongoing person movement up to t=1004.0 (4s past initial trigger)
+            if clock[0] <= 1004.0:
+                latest_motion[0] = clock[0]
+            await asyncio.sleep(0.005)
+            raise asyncio.TimeoutError
+
+    async def fake_exec(*cmd: str, **_kwargs) -> FakeDynProc:
+        spawned_cmds.append(cmd)
+        snap_tmp_arg = Path(cmd[cmd.index("-update") + 5])
+        clip_arg = Path(cmd[-1])
+        return FakeDynProc(snap_tmp_arg, clip_arg)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("stasi.camera.recorder.asyncio.create_subprocess_exec", fake_exec)
+        mp.setattr("stasi.camera.recorder.time.time", lambda: clock[0])
+        finish_clip = await rec.start_post_only_event(
+            snap_path,
+            clip_path,
+            duration_seconds=2,
+            max_duration_seconds=30,
+            last_motion_ts_fn=lambda: latest_motion[0],
+        )
+        assert snap_path.exists()
+        # Hard safety cap (-t 30) passed to ffmpeg while stdin stays open (no -nostdin)
+        assert "-nostdin" not in spawned_cmds[0]
+        assert spawned_cmds[0][spawned_cmds[0].index("-t") + 1] == "30"
+
+        final_clip = await finish_clip()
+        assert final_clip == clip_path
+        # Must NOT stop at t=1002 (initial post=2s); must extend until t=1006 (latest_motion 1004 + 2s quiet)
+        assert clock[0] >= 1006.0
+        assert stdin_writes == [b"q\n"]
+
+
+@pytest.mark.asyncio
+async def test_pre_post_dynamic_motion_extends_ring_collection(tmp_path: Path) -> None:
+    rec = _make_recorder(tmp_path, pre=2, post=2)
+    clock = [2000.0]
+    latest_motion = [2000.0]
+    _write_seg(rec.ring_dir, "seg_5000_000001.ts", 1999.0)
+
+    concatenated_count = 0
+
+    async def fake_concat(ts_files: list[Path], output_path: Path) -> bool:
+        nonlocal concatenated_count
+        concatenated_count = len(ts_files)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"z" * 4096)
+        return True
+
+    orig_sleep = asyncio.sleep
+    step = [0]
+
+    async def fake_sleep(_delay: float) -> None:
+        step[0] += 1
+        clock[0] += 2.0
+        idx = step[0] + 1
+        _write_seg(rec.ring_dir, f"seg_5000_{idx:06d}.ts", clock[0])
+        # Keep moving through t=2004 (so quiet target becomes 2004 + 2 = 2006)
+        if clock[0] <= 2004.0:
+            latest_motion[0] = clock[0]
+        await orig_sleep(0.005)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(rec, "_concat_ts_files", fake_concat)
+        mp.setattr("stasi.camera.recorder.time.time", lambda: clock[0])
+        mp.setattr("stasi.camera.recorder.asyncio.sleep", fake_sleep)
+        out = await rec._capture_pre_post_clip(
+            tmp_path / "extended_ring.mp4",
+            last_motion_ts_fn=lambda: latest_motion[0],
+        )
+
+    assert out is not None and out.exists()
+    assert clock[0] >= 2006.0
+    # 1 pre segment + 3 post segments (t=2002, 2004, 2006)
+    assert concatenated_count == 4
+
+
+@pytest.mark.asyncio
+async def test_worker_ignores_sustain_when_idle_and_measures_cooldown_from_clip_end(
+    tmp_path: Path,
+) -> None:
+    from stasi.camera.motion import MotionResult
+    from stasi.camera.worker import CameraWorker, MotionAlertEvent
+    from stasi.config import MotionConfig, RuntimeStateStore
+
+    cam = CameraConfig(
+        id="cam1",
+        short_id="wg",
+        name="Wintergarten",
+        main_rtsp="rtsp://127.0.0.1/main",
+        sub_rtsp="rtsp://127.0.0.1/sub",
+        recording_mode=RecordingMode.POST_ONLY,
+        motion=MotionConfig(cooldown_seconds=5),
+    )
+    alerts: list[MotionAlertEvent] = []
+
+    async def on_alert(ev: MotionAlertEvent) -> None:
+        alerts.append(ev)
+
+    worker = CameraWorker(
+        cam_cfg=cam,
+        rec_settings=RecordingSettings(default_mode=RecordingMode.POST_ONLY, post_seconds=10, max_clip_seconds=60),
+        ffmpeg_bin="ffmpeg",
+        spool_dir=tmp_path / "spool",
+        ram_dir=tmp_path / "ram",
+        continuous_dir=tmp_path / "cont",
+        state_store=RuntimeStateStore(tmp_path / "state.json"),
+        on_motion_alert=on_alert,
+    )
+
+    release_clip = asyncio.Event()
+
+    async def fake_start_post_only(snap_path: Path, clip_path: Path, **_kwargs):
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
+        snap_path.write_bytes(b"\xff\xd8\xff\xd9")
+
+        async def _finish() -> Path:
+            await release_clip.wait()
+            clip_path.write_bytes(b"C" * 2048)
+            return clip_path
+
+        return _finish
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(worker.recorder, "start_post_only_event", fake_start_post_only)
+
+        # 1. Sustain-only frame while idle MUST NOT trigger an alert
+        await worker._handle_motion_frame(
+            MotionResult(triggered=False, sustained=True, changed_percent=1.8, timestamp=100.0)
+        )
+        assert len(alerts) == 0
+
+        # 2. Full trigger starts Event 1
+        await worker._handle_motion_frame(
+            MotionResult(triggered=True, sustained=True, changed_percent=12.0, timestamp=101.0)
+        )
+        assert len(alerts) == 1
+        assert worker._active_motion_ts == 101.0
+
+        # 3. Sustain-only frame while Event 1 is active extends _active_motion_ts without a 2nd alert
+        await worker._handle_motion_frame(
+            MotionResult(triggered=False, sustained=True, changed_percent=1.6, timestamp=118.0)
+        )
+        assert len(alerts) == 1
+        assert worker._active_motion_ts == 118.0
+
+        # Finish clip at fake wall clock t=130.0 -> cooldown applies until t=135.0
+        mp.setattr("stasi.camera.worker.time.time", lambda: 130.0)
+        release_clip.set()
+        await alerts[0].clip_task
+        assert not worker._handling_event
+
+        # 4. Trigger 3s after clip end (t=133.0 < 130+5) is suppressed by post-clip cooldown
+        await worker._handle_motion_frame(
+            MotionResult(triggered=True, sustained=True, changed_percent=9.0, timestamp=133.0)
+        )
+        assert len(alerts) == 1
+
+        # 5. Trigger 6s after clip end (t=136.0 >= 130+5) immediately starts Event 2!
+        await worker._handle_motion_frame(
+            MotionResult(triggered=True, sustained=True, changed_percent=9.0, timestamp=136.0)
+        )
+        assert len(alerts) == 2
+        await alerts[1].clip_task

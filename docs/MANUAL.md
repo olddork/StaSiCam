@@ -484,7 +484,7 @@ All cameras are configured in **`config/cameras.yaml`**.
       width: 160                # Downscaled grayscale width
       height: 90                # Downscaled grayscale height
       sensitivity: "medium"     # "low", "medium", or "high"
-      cooldown_seconds: 30      # Minimum gap between motion alerts from this camera
+      cooldown_seconds: 5       # Minimum gap after a motion clip finishes before starting the next alert
       ptz_settle_seconds: 4     # Seconds to ignore motion after PTZ stops (minimum enforced is 6s for move / 7s for preset)
       exclude_zones: []         # List of [x1, y1, x2, y2] rectangles in 0.0..1.0 to ignore (e.g. a window or TV)
 

@@ -45,9 +45,12 @@ def test_load_example_configs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert cfg.health.check_interval_seconds == 30
     assert cfg.health.offline_grace_seconds == 120
     assert cfg.recording.default_mode == RecordingMode.PRE_POST
+    assert cfg.recording.post_seconds == 10
+    assert cfg.recording.max_clip_seconds == 60
     assert len(cfg.cameras) == 3
     enabled = [c for c in cfg.cameras if c.enabled]
     assert len(enabled) == 2
+    assert enabled[0].motion.cooldown_seconds == 5
     assert enabled[0].short_id == "lr"
     assert enabled[1].short_id == "hall"
     assert "admin:admin123@" in enabled[0].main_rtsp

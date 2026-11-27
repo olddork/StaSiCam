@@ -77,3 +77,19 @@ def test_ptz_reset_rebuilds_background_without_false_trigger() -> None:
     # Real motion in the new scene should trigger normally
     person = _frame_with_box(80, 45, (20, 10, 50, 35), bg=200, fg=40)
     assert det.process_raw_frame(person).triggered
+
+
+def test_sustain_hysteresis_keeps_active_motion_without_false_initial_trigger() -> None:
+    # 160x90 = 14,400 px. On LOW: trigger >= 3.0% (432 px), sustain >= 1.2% (173 px).
+    det = FrameMotionDetector(width=160, height=90, sensitivity=Sensitivity.LOW, warmup_frames=2)
+    static = _solid_frame(160, 90, 80)
+    for _ in range(4):
+        res = det.process_raw_frame(static)
+        assert not res.triggered
+        assert not res.sustained
+
+    # ~18x14 box = ~252 px (~1.75% of 160x90) with diff 32 (>25 sustain, <35 trigger) -> sustained ONLY
+    subtle_walk = _frame_with_box(160, 90, (40, 30, 58, 44), bg=80, fg=114)
+    res_subtle = det.process_raw_frame(subtle_walk)
+    assert not res_subtle.triggered
+    assert res_subtle.sustained
