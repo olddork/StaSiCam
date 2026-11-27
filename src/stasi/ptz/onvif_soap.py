@@ -53,6 +53,22 @@ def _find_text(root: ET.Element, name: str) -> Optional[str]:
     return None
 
 
+def _posix_tz_string(now_local: Optional[datetime.datetime] = None) -> str:
+    """
+    Builds a POSIX TZ string (where UTC+1 is 'GMT-1') for ONVIF SetSystemDateAndTime
+    so camera OSD overlays display accurate host local wall-clock time.
+    """
+    dt = now_local or datetime.datetime.now().astimezone()
+    offset_sec = int(round((dt.utcoffset() or datetime.timedelta(0)).total_seconds()))
+    posix_sec = -offset_sec
+    sign = "-" if posix_sec < 0 else "+"
+    total_mins = abs(posix_sec) // 60
+    hours, mins = divmod(total_mins, 60)
+    if mins:
+        return f"GMT{sign}{hours}:{mins:02d}"
+    return f"GMT{sign}{hours}"
+
+
 def build_wsse_header(username: str, password: str, clock_offset_sec: float = 0.0) -> str:
     nonce_bytes = os.urandom(16)
     nonce_b64 = base64.b64encode(nonce_bytes).decode("ascii")
@@ -343,6 +359,49 @@ class OnvifSoapPTZ(PTZController):
         if st != 200:
             raise RuntimeError(f"ONVIF GotoPreset failed on {self.cfg.host}: HTTP {st} {txt[:200]}")
 
+    def _sync_clock_sync(self) -> bool:
+        if not self.cfg.host:
+            return False
+        device_url = f"http://{self.cfg.host}:{self.cfg.port}/onvif/device_service"
+        now_local = datetime.datetime.now().astimezone()
+        now_utc = now_local.astimezone(datetime.timezone.utc)
+        tz_str = _xml_escape(_posix_tz_string(now_local))
+
+        body = f"""
+        <SetSystemDateAndTime xmlns="http://www.onvif.org/ver10/device/wsdl">
+          <DateTimeType>Manual</DateTimeType>
+          <DaylightSavings>false</DaylightSavings>
+          <TimeZone>
+            <TZ xmlns="http://www.onvif.org/ver10/schema">{tz_str}</TZ>
+          </TimeZone>
+          <UTCDateTime>
+            <Time xmlns="http://www.onvif.org/ver10/schema">
+              <Hour>{now_utc.hour}</Hour>
+              <Minute>{now_utc.minute}</Minute>
+              <Second>{now_utc.second}</Second>
+            </Time>
+            <Date xmlns="http://www.onvif.org/ver10/schema">
+              <Year>{now_utc.year}</Year>
+              <Month>{now_utc.month}</Month>
+              <Day>{now_utc.day}</Day>
+            </Date>
+          </UTCDateTime>
+        </SetSystemDateAndTime>"""
+
+        auth_candidates = (
+            [False]
+            if self.cfg.auth_mode == "none"
+            else [True]
+            if self.cfg.auth_mode == "wsse"
+            else [False, True]
+        )
+        for use_wsse in auth_candidates:
+            st, _txt = self._post_soap(device_url, body, use_wsse=use_wsse, timeout=4.0)
+            if st == 200:
+                self._clock_offset = 0.0
+                return True
+        return False
+
     async def move(self, direction: PTZDirection, duration_scale: float = 1.0) -> None:
         async with self._lock:
             await asyncio.to_thread(self._move_sync, direction, duration_scale)
@@ -354,3 +413,7 @@ class OnvifSoapPTZ(PTZController):
     async def goto_preset(self, token: str) -> None:
         async with self._lock:
             await asyncio.to_thread(self._goto_preset_sync, token)
+
+    async def sync_clock(self) -> bool:
+        async with self._lock:
+            return await asyncio.to_thread(self._sync_clock_sync)

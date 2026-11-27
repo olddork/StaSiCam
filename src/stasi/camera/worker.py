@@ -106,6 +106,7 @@ class CameraWorker:
         self._muted_until_ts: float = saved_mute if saved_mute > time.time() else 0.0
         self._ptz_suppress_until_ts: float = 0.0
         self._handling_event = False
+        self._last_clock_sync_ts: float = 0.0
         self.last_motion_dt: Optional[datetime.datetime] = None
         self.offline_since_ts: Optional[float] = time.time()
 
@@ -271,9 +272,25 @@ class CameraWorker:
         path = self._event_file_path(kind="manual", ext="mp4")
         return await self.recorder.record_manual_or_direct_clip(path, dur)
 
+    async def _sync_clock_background(self) -> None:
+        try:
+            if await self.ptz.sync_clock():
+                logger.info("[%s] Synced camera ONVIF clock to host local time", self.id)
+        except Exception as exc:
+            logger.debug("[%s] Camera ONVIF clock sync skipped: %s", self.id, exc)
+
     def _on_stream_status(self, online: bool) -> None:
         if online:
             self.offline_since_ts = None
+            now_mono = time.monotonic()
+            if self.ptz.supported and (now_mono - self._last_clock_sync_ts) >= 60.0:
+                self._last_clock_sync_ts = now_mono
+                try:
+                    asyncio.get_running_loop().create_task(
+                        self._sync_clock_background(), name=f"clock-sync-{self.id}"
+                    )
+                except RuntimeError:
+                    pass
         elif self.offline_since_ts is None:
             self.offline_since_ts = time.time()
         logger.info("[%s] Stream status -> %s", self.id, "ONLINE" if online else "OFFLINE")

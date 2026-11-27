@@ -38,6 +38,10 @@ class PTZController(ABC):
     async def goto_preset(self, token: str) -> None:
         raise NotImplementedError("Presets are not supported by this PTZ driver.")
 
+    async def sync_clock(self) -> bool:
+        """Optionally synchronizes the camera's internal OSD clock to host time."""
+        return False
+
 
 class NoopPTZ(PTZController):
     """Placeholder driver for fixed (non-PTZ) cameras."""
