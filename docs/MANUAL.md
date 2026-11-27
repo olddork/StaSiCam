@@ -543,7 +543,7 @@ Add dedicated variables to **`.env`** instead of hardcoding passwords into `came
 ```dotenv
 # Existing default cameras
 CAM_USER=admin
-CAM_PASS=admin123
+CAM_PASS=YOUR_CAM_PASS
 
 # New brand (e.g. Tapo or Reolink)
 TAPO_USER=camera_account

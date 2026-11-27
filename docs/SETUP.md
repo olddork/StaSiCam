@@ -86,7 +86,7 @@ copy config\cameras.yaml.example config\cameras.yaml
 1. Edit `.env`:
    - Set `TELEGRAM_BOT_TOKEN`
    - Set `TELEGRAM_ALLOWED_CHAT_IDS` (comma-separated if multiple family members should control/receive alerts)
-   - Verify `CAM_USER=admin` and `CAM_PASS=admin123`
+   - Verify `CAM_USER=admin` and `CAM_PASS=YOUR_CAM_PASS`
 2. Edit `config/cameras.yaml`:
    - Put in the static local IPs of your two cameras (`cam1`, `cam2`).
    - Keep `cam3` set to `enabled: false` until you add the 3rd camera.

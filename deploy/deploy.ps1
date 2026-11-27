@@ -3,9 +3,9 @@
     Deploys StaSi from Windows to the Acer Linux Mint host over SSH/SCP.
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -HostName 192.168.178.98 -User steffen
+    powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -HostName <HOST_IP> -User <LINUX_USER>
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -HostName 192.168.178.98 -User steffen -IncludeSecrets -FirstSetup
+    powershell -ExecutionPolicy Bypass -File .\deploy\deploy.ps1 -HostName <HOST_IP> -User <LINUX_USER> -IncludeSecrets -FirstSetup
 #>
 
 [CmdletBinding()]
