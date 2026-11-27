@@ -76,6 +76,10 @@ class FakeTelegramAPIBot:
         self.deleted_messages.append((chat_id, message_id))
         return True
 
+    async def edit_message_reply_markup(self, **kwargs: Any) -> Any:
+        self.edited_captions.append(kwargs)
+        return SimpleNamespace(message_id=kwargs["message_id"])
+
 
 def _build_env(tmp_path: Path) -> tuple[StaSiTelegramBot, dict[str, CameraWorker], UploadQueueManager, FakeTelegramAPIBot]:
     cfg = StaSiConfig(
@@ -298,3 +302,27 @@ async def test_live_rtsp_transport_switch_and_panel_buttons(tmp_path: Path) -> N
         "rtsp:cam1:udp": "📡 RTSP: UDP",
     }
     assert "RTSP: <b>TCP</b>" in tg_bot._camera_status_text(cam)
+
+
+@pytest.mark.asyncio
+async def test_startup_banner_waits_for_online_badges_and_refreshes_late_camera(tmp_path: Path) -> None:
+    tg_bot, cams, _queue, fake_api = _build_env(tmp_path)
+    cams["cam1"].motion_runner.online = True
+    cams["cam2"].motion_runner.online = False
+
+    async def delayed_cam2() -> None:
+        await asyncio.sleep(1.2)
+        cams["cam2"].motion_runner.online = True
+
+    helper = asyncio.create_task(delayed_cam2())
+    await tg_bot._send_startup_banners(warmup_timeout=0.3, followup_timeout=2.5)
+    await helper
+
+    assert len(fake_api.sent_messages) == 1
+    first_btns = [b.text for r in fake_api.sent_messages[0]["reply_markup"].inline_keyboard for b in r]
+    assert any("🟢🛡️ Wintergarten" in t for t in first_btns)
+
+    # Once cam2 came online slightly later, the startup keyboard markup refreshed to 🟢 in-place
+    assert len(fake_api.edited_captions) >= 1
+    updated_btns = [b.text for r in fake_api.edited_captions[-1]["reply_markup"].inline_keyboard for b in r]
+    assert any("🟢🛡️ Office" in t for t in updated_btns)

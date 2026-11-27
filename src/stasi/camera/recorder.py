@@ -13,7 +13,7 @@ import signal
 import tempfile
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from stasi.config import CameraConfig, RecordingMode, RecordingSettings
 
@@ -161,6 +161,7 @@ class CameraRecorder:
         self._mode_lock = asyncio.Lock()
         self._archived_segments: set[str] = set()
         self._last_continuous_flush_ts: float = 0.0
+        self._last_direct_rtsp_close_ts: float = 0.0
         self.last_error: str = ""
 
     @property
@@ -568,6 +569,7 @@ class CameraRecorder:
                 str(output_path),
             ]
             rc, err = await _run_ffmpeg(cmd, timeout=12.0)
+            self._last_direct_rtsp_close_ts = time.monotonic()
             if rc == 0 and output_path.exists() and output_path.stat().st_size > 0:
                 return output_path
             last_err = err
@@ -582,9 +584,147 @@ class CameraRecorder:
 
         raise RuntimeError(f"[{self.cam.id}] Snapshot failed: {last_err}")
 
+    async def start_post_only_event(
+        self,
+        snap_path: Path,
+        clip_path: Path,
+        duration_seconds: Optional[int] = None,
+    ) -> Callable[[], Awaitable[Path]]:
+        """
+        Captures BOTH the instant HD JPEG snapshot and the post-motion MP4 clip over ONE single
+        RTSP connection (`ffmpeg` dual-output). Eliminates the Slot-2 teardown race between
+        `capture_snapshot()` and `record_direct_clip()`, cuts `:554` connections in half, and
+        starts the video clip at the exact same first keyframe as the snapshot.
+        """
+        dur = self.settings.post_seconds if duration_seconds is None else duration_seconds
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
+        clip_path.parent.mkdir(parents=True, exist_ok=True)
+        snap_tmp = snap_path.with_suffix(".part.jpg")
+        try:
+            snap_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        cmd = [
+            self.ffmpeg_bin,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            *build_rtsp_input_args(self.rtsp_transport, RTSP_SOCKET_TIMEOUT_US),
+            "-fflags",
+            "+genpts+discardcorrupt",
+            "-i",
+            self.cam.main_rtsp,
+            "-map",
+            "0:v:0",
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+            "-q:v",
+            "3",
+            "-y",
+            str(snap_tmp),
+            "-t",
+            str(dur),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-movflags",
+            "+faststart",
+            "-y",
+            str(clip_path),
+        ]
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        def _promote_complete_jpeg() -> bool:
+            try:
+                if not snap_tmp.exists():
+                    return False
+                data = snap_tmp.read_bytes()
+                if len(data) > 256 and data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
+                    snap_tmp.replace(snap_path)
+                    return True
+            except OSError:
+                pass
+            return False
+
+        snap_deadline = time.monotonic() + 12.0
+        snap_ready = False
+        while time.monotonic() < snap_deadline:
+            if _promote_complete_jpeg():
+                snap_ready = True
+                break
+            if proc.returncode is not None:
+                snap_ready = _promote_complete_jpeg()
+                break
+            await asyncio.sleep(0.08)
+
+        if not snap_ready:
+            err_txt = ""
+            if proc.returncode is None:
+                await stop_ffmpeg_process(proc, timeout=2.5)
+                err_txt = "ffmpeg timed out after 12.0s waiting for initial keyframe"
+            elif proc.stderr:
+                try:
+                    raw_err = await asyncio.wait_for(proc.stderr.read(), timeout=1.0)
+                    err_txt = raw_err.decode("utf-8", errors="replace").strip()
+                except Exception:
+                    pass
+            self._last_direct_rtsp_close_ts = time.monotonic()
+            try:
+                snap_tmp.unlink(missing_ok=True)
+                clip_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RuntimeError(f"[{self.cam.id}] Snapshot failed: {err_txt or f'rc={proc.returncode}'}")
+
+        async def _finish_clip() -> Path:
+            try:
+                _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=dur + 20.0)
+                rc = proc.returncode or 0
+                err = stderr_bytes.decode("utf-8", errors="replace").strip()
+            except asyncio.TimeoutError:
+                await stop_ffmpeg_process(proc, timeout=2.5)
+                rc = -1
+                err = f"ffmpeg clip timed out after {dur + 20.0:.1f}s"
+            except asyncio.CancelledError:
+                await stop_ffmpeg_process(proc, timeout=2.5)
+                raise
+            finally:
+                self._last_direct_rtsp_close_ts = time.monotonic()
+                try:
+                    snap_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            if rc == 0 and clip_path.exists() and clip_path.stat().st_size > 1024:
+                return clip_path
+            raise RuntimeError(f"[{self.cam.id}] Direct clip recording failed: {err or f'rc={rc}'}")
+
+        return _finish_clip
+
     async def record_direct_clip(self, output_path: Path, duration_seconds: int) -> Path:
         """Record an HD MP4 clip directly via -c:v copy (zero video re-encoding)."""
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        # If a direct RTSP session (e.g. cold-ring snapshot) just closed <1.5s ago, let LIVE555 finish freeing Slot 2
+        since_close = time.monotonic() - self._last_direct_rtsp_close_ts
+        if 0.0 <= since_close < 1.5:
+            await asyncio.sleep(1.5 - since_close)
         urls = [self.cam.main_rtsp]
         if self.cam.sub_rtsp != self.cam.main_rtsp:
             urls.append(self.cam.sub_rtsp)
@@ -620,6 +760,7 @@ class CameraRecorder:
                 str(output_path),
             ]
             rc, err = await _run_ffmpeg(cmd, timeout=duration_seconds + 20.0)
+            self._last_direct_rtsp_close_ts = time.monotonic()
             if rc == 0 and output_path.exists() and output_path.stat().st_size > 1024:
                 return output_path
             last_err = err

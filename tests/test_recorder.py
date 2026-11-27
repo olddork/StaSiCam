@@ -231,3 +231,55 @@ async def test_snapshot_skips_second_rtsp_url_when_camera_rejects_connection(tmp
 
     # Must NOT immediately hammer sub_rtsp on the same wedged/full :554 daemon
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_post_only_single_session_captures_snapshot_then_clip(tmp_path: Path) -> None:
+    rec = _make_recorder(tmp_path, pre=4, post=2)
+    rec._mode = RecordingMode.POST_ONLY
+    snap_path = tmp_path / "event_snap.jpg"
+    clip_path = tmp_path / "event_clip.mp4"
+
+    spawned_cmds: list[tuple[str, ...]] = []
+    allow_clip_finish = asyncio.Event()
+
+    class FakeProc:
+        def __init__(self, snap_tmp: Path, out_clip: Path) -> None:
+            self.returncode: int | None = None
+            self.stderr = asyncio.StreamReader()
+            self._snap_tmp = snap_tmp
+            self._out_clip = out_clip
+            self._writer = asyncio.create_task(self._produce())
+
+        async def _produce(self) -> None:
+            await asyncio.sleep(0.05)
+            # Valid SOI..EOI JPEG frame written early while clip continues
+            self._snap_tmp.write_bytes(b"\xff\xd8" + (b"\x00" * 400) + b"\xff\xd9")
+            await allow_clip_finish.wait()
+            self._out_clip.write_bytes(b"M" * 4096)
+            self.returncode = 0
+            self.stderr.feed_eof()
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            await self._writer
+            return b"", b""
+
+    async def fake_exec(*cmd: str, **_kwargs) -> FakeProc:
+        spawned_cmds.append(cmd)
+        snap_tmp_arg = Path(cmd[cmd.index("-update") + 5])
+        clip_arg = Path(cmd[-1])
+        return FakeProc(snap_tmp_arg, clip_arg)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("stasi.camera.recorder.asyncio.create_subprocess_exec", fake_exec)
+        finish_clip = await rec.start_post_only_event(snap_path, clip_path, duration_seconds=2)
+        # Snapshot is ready on disk BEFORE the clip finishes, using only ONE ffmpeg RTSP process!
+        assert snap_path.exists()
+        assert not clip_path.exists()
+        assert len(spawned_cmds) == 1
+
+        allow_clip_finish.set()
+        final_clip = await finish_clip()
+        assert final_clip == clip_path
+        assert clip_path.exists()
+        assert len(spawned_cmds) == 1

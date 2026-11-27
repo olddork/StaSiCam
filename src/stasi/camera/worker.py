@@ -306,16 +306,28 @@ class CameraWorker:
             snap_path = self._event_file_path(kind="motion", ext="jpg", now=dt)
             clip_path = self._event_file_path(kind="motion", ext="mp4", now=dt)
 
-            await self.recorder.capture_snapshot(snap_path, prefer_ring=True)
+            if self.recording_mode == RecordingMode.POST_ONLY:
+                finish_clip = await self.recorder.start_post_only_event(snap_path, clip_path)
 
-            async def _record_clip_safe() -> Optional[Path]:
-                try:
-                    return await self.recorder.record_motion_clip(clip_path)
-                except Exception:
-                    logger.exception("[%s] Failed recording motion clip", self.id)
-                    return None
-                finally:
-                    self._handling_event = False
+                async def _record_clip_safe() -> Optional[Path]:
+                    try:
+                        return await finish_clip()
+                    except Exception:
+                        logger.exception("[%s] Failed recording motion clip", self.id)
+                        return None
+                    finally:
+                        self._handling_event = False
+            else:
+                await self.recorder.capture_snapshot(snap_path, prefer_ring=True)
+
+                async def _record_clip_safe() -> Optional[Path]:
+                    try:
+                        return await self.recorder.record_motion_clip(clip_path)
+                    except Exception:
+                        logger.exception("[%s] Failed recording motion clip", self.id)
+                        return None
+                    finally:
+                        self._handling_event = False
 
             clip_task = asyncio.create_task(
                 _record_clip_safe(), name=f"motion-clip-{self.id}"

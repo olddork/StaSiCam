@@ -206,6 +206,7 @@ class StaSiTelegramBot:
         self._started_at = time.time()
         self._retention_stop = asyncio.Event()
         self._retention_task: Optional[asyncio.Task[None]] = None
+        self._startup_task: Optional[asyncio.Task[None]] = None
 
     def set_auto_delete_hours(self, hours: int) -> int:
         if hours not in ALLOWED_AUTO_DELETE_HOURS:
@@ -1745,7 +1746,26 @@ class StaSiTelegramBot:
         self._retention_task = asyncio.create_task(
             self._retention_loop(), name="telegram-auto-delete"
         )
+        self._startup_task = asyncio.create_task(
+            self._send_startup_banners(), name="telegram-startup-banner"
+        )
 
+    async def _send_startup_banners(self, warmup_timeout: float = 6.0, followup_timeout: float = 20.0) -> None:
+        """
+        Waits briefly (~1.5-6s) for initial RTSP frames so the startup menu buttons render 🟢
+        instead of 🔴, and silently refreshes the buttons if any slower camera connects shortly after.
+        """
+        deadline = time.monotonic() + warmup_timeout
+        while self.cameras and time.monotonic() < deadline:
+            if all(c.online for c in self.cameras.values()):
+                break
+            await asyncio.sleep(0.25)
+
+        if not self._app:
+            return
+
+        initial_online = {cid: c.online for cid, c in self.cameras.items()}
+        sent_msgs: dict[int, int] = {}
         for chat_id in self.allowed_ids:
             try:
                 msg = await self._send_message_retry(
@@ -1758,12 +1778,44 @@ class StaSiTelegramBot:
                     parse_mode=ParseMode.HTML,
                 )
                 if msg:
+                    sent_msgs[chat_id] = msg.message_id
                     self._track_message(chat_id, msg.message_id, kind="startup")
             except Exception as exc:
                 logger.warning("Could not send startup message to chat %s: %s", chat_id, exc)
 
+        if not sent_msgs or all(initial_online.values()):
+            return
+
+        # If any camera was still handshaking at 6s, watch briefly and update buttons in-place once online
+        followup_deadline = time.monotonic() + followup_timeout
+        last_seen = dict(initial_online)
+        while self._app and time.monotonic() < followup_deadline:
+            await asyncio.sleep(1.0)
+            current = {cid: c.online for cid, c in self.cameras.items()}
+            if current != last_seen:
+                last_seen = current
+                markup = self._main_menu_markup()
+                for chat_id, msg_id in list(sent_msgs.items()):
+                    try:
+                        await self._app.bot.edit_message_reply_markup(
+                            chat_id=chat_id,
+                            message_id=msg_id,
+                            reply_markup=markup,
+                        )
+                    except Exception:
+                        pass
+            if all(last_seen.values()):
+                break
+
     async def stop(self) -> None:
         self._retention_stop.set()
+        if self._startup_task:
+            self._startup_task.cancel()
+            try:
+                await self._startup_task
+            except asyncio.CancelledError:
+                pass
+            self._startup_task = None
         if self._retention_task:
             self._retention_task.cancel()
             try:
