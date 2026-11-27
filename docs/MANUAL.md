@@ -629,13 +629,29 @@ Check `/status` and `/snap <short_id>` in Telegram, then block WAN access for th
 
 ---
 
-### 5.3 Tuning Motion Detection & Exclusion Zones
+### 5.3 How Motion Detection Works, Sensitivity Hysteresis & Exclusion Zones
 
-- **Sensitivity (adjustable live in Telegram `/menu`):**
-  - `low`: ignores small/subtle changes (pixel diff > 35 across ≥ 3.0% of frame) — best for outdoor shadows/trees or pets
-  - `medium` *(default)*: balanced (pixel diff > 25 across ≥ 1.5% of frame)
-  - `high`: very sensitive (pixel diff > 18 across ≥ 0.7% of frame)
-- **Cooldown (`cooldown_seconds`):** Minimum seconds between alerts from the same camera (default `30`). Increase to `60`–`120` in busy rooms.
+Twice per second (`fps: 2`), StaSi downscales each camera's substream to a tiny **`160 × 90` grayscale thumbnail (`14,400` total pixels)**, where each pixel has a brightness from `0` (black) to `255` (white). Each frame is compared pixel-by-pixel against a rolling background average using two checks:
+1. **Brightness jump (`0–255`):** Did a pixel's brightness shift by more than normal sensor/compression noise?
+2. **Screen area (`%` of `14,400` pixels):** What share of the active frame jumped at the same moment?
+
+#### Two-Bar "Thermostat" Hysteresis (Wake-Up vs. Stay-Awake)
+Using a single threshold creates a catch-22 on cameras watching glass doors or rooms with outdoor trees: a strict threshold (`low` = `3.0%`) prevents false alarms from wind, yet once a real person enters and walks further back or pauses by a door (`1.3%–2.5%` frame change), a single `3.0%` cutoff would prematurely assume motion stopped.
+
+StaSi solves this like a thermostat—using a **strict Wake-Up Bar** to start a new alert and a **gentler Stay-Awake Bar** solely to keep an *already recording* clip open:
+
+| Sensitivity Preset *(live in `/menu`)* | **Wake-Up Bar** (starts a new alert) | **Stay-Awake Bar** (extends an active clip) | Visual size on `160 × 90` (`14,400` px) | Best for |
+| --- | --- | --- | --- | --- |
+| **`low`** | **3.0%** (~432 px, jump > 35) | **1.2%** (~173 px, jump > 25) | Wakes for large events; stays recording for a ~`9×19` px person moving across the room | Sunrooms/windows, outdoor shadows, pets |
+| **`medium`** *(default)* | **1.5%** (~216 px, jump > 25) | **0.7%** (~101 px, jump > 20) | Wakes for normal room entry; stays recording for arm/upper-body motion (~`10×10` px) | Standard indoor rooms & hallways |
+| **`high`** | **0.7%** (~101 px, jump > 18) | **0.4%** (~58 px, jump > 16) | Very sensitive wake-up; keeps recording for subtle motion (~`7×8` px) | Quiet indoor spaces / close-up doorways |
+
+> **Zero extra false alarms:** When no clip is recording, the gentler Stay-Awake Bar is completely ignored—only crossing the **Wake-Up Bar** can trigger an alert.
+
+#### Dynamic Clip Length, Safety Ceiling & Cooldown
+- **Quiet Tail (`recording.post_seconds`, default `10`):** Instead of cutting off at a fixed length while someone is still moving, StaSi keeps recording until **`post_seconds` of calm** after the last Stay-Awake motion frame.
+- **Hard Safety Cap (`recording.max_clip_seconds`, default `60`):** Upper limit on a single motion clip if movement never stops (keeps clips compact and well under Telegram's 50 MB inline video limit).
+- **Post-Clip Cooldown (`motion.cooldown_seconds`, default `5`):** Measured from **when the clip finishes** (not when it started). Increase to `30`–`120` if you want fewer alerts in high-traffic rooms.
 - **Exclusion Zones (`exclude_zones`):** Ignore moving trees outside a window, a TV screen, or a ceiling fan. Coordinates are **normalized `0.0` to `1.0`** where `(0.0, 0.0)` is the top-left corner and `(1.0, 1.0)` is the bottom-right corner:
   ```yaml
     motion:
@@ -687,9 +703,9 @@ Change any camera's mode live in Telegram (`/menu` → pick camera → tap mode 
 
 | Mode | RAM Ring (`/dev/shm`) | Idle HD Stream? | Local 24/7 SSD Loop? | What Happens on Motion |
 | --- | --- | --- | --- | --- |
-| **`pre_post`** *(Default)* | Yes (~0 SSD wear) | Yes | No | Captures ~6s **before** + 10s **after** motion → sends 1 Telegram alert + uploads still & clip to Drive |
-| **`post_only`** | No | **No** (lowest Wi-Fi/CPU) | No | Opens HD stream on trigger → grabs snapshot + 10s post-motion clip → Telegram + Drive |
-| **`continuous`** (`24/7 Loop`) | Yes (shared) | Yes | **Yes** (`data/continuous/<id>`, auto-pruned at `max_continuous_gb`) | Same Pre+Post motion alert to Telegram + Drive **plus** continuous 5-min MP4 archive on local SSD |
+| **`pre_post`** *(Default)* | Yes (~0 SSD wear) | Yes | No | Captures ~6s **before** trigger + records until `post_seconds` (10s) of calm (up to `max_clip_seconds` 60s) → 1 Telegram alert + Drive |
+| **`post_only`** | No | **No** (lowest Wi-Fi/CPU) | No | Opens 1 HD RTSP session → instant snapshot + records until 10s of calm (up to 60s cap) → Telegram + Drive |
+| **`continuous`** (`24/7 Loop`) | Yes (shared) | Yes | **Yes** (`data/continuous/<id>`, auto-pruned at `max_continuous_gb`) | Same dynamic Pre+Post motion alert to Telegram + Drive **plus** continuous 5-min MP4 archive on local SSD |
 
 ### 6.2 Storage Backends & Reliability
 

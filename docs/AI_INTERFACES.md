@@ -161,7 +161,9 @@ All Telegram UI lives in `src/stasi/bot/telegram_bot.py`:
 ### `stasi.config`
 - **Enums:**
   - `RecordingMode(str, Enum)`: `PRE_POST="pre_post"`, `POST_ONLY="post_only"`, `CONTINUOUS="continuous"` (`.label` → human display name).
-  - `Sensitivity(str, Enum)`: `LOW="low"` `(35, 3.0%)`, `MEDIUM="medium"` `(25, 1.5%)`, `HIGH="high"` `(18, 0.7%)` via `.thresholds -> tuple[int, float]`.
+  - `Sensitivity(str, Enum)`:
+    - `.thresholds -> tuple[int, float]` (wake-up bar to start a new alert): `LOW` `(35, 3.0%)`, `MEDIUM` `(25, 1.5%)`, `HIGH` `(18, 0.7%)`.
+    - `.sustain_thresholds -> tuple[int, float]` (stay-awake hysteresis bar to extend an active clip; ignored when idle): `LOW` `(25, 1.2%)`, `MEDIUM` `(20, 0.7%)`, `HIGH` `(16, 0.4%)`.
 - **Dataclasses:**
   - `StaSiConfig(app, telegram, recording, storage, cameras, base_dir, health)` — `.resolve_path(p: Path) -> Path`.
   - `AppSettings(data_dir, ram_buffer_dir, ffmpeg_bin, log_level, rtsp_transport)` — `.resolved_ram_buffer_dir() -> Path` (uses `/dev/shm/stasi` on POSIX if writable, else `<data_dir>/ram_buffer`).
@@ -189,14 +191,15 @@ All Telegram UI lives in `src/stasi/bot/telegram_bot.py`:
   - PTZ (with automatic motion suppression): `async move_ptz(direction: PTZDirection, duration_scale=1.0)`, `async list_presets() -> list[PTZPreset]`, `async goto_preset(token: str)`.
   - Capture: `async take_snapshot(kind="manual") -> Path`, `async record_manual_clip(duration_seconds=None) -> Path`.
 - `MotionAlertEvent(cam_id, cam_name, timestamp, changed_percent, snapshot_path, clip_task: asyncio.Task[Optional[Path]], short_id="")`.
-- `FrameMotionDetector` (`motion.py`): `reset()`, `process_raw_frame(raw_bytes: bytes, now=None) -> MotionResult`.
-- `MotionStreamRunner` (`motion.py`): `start()`, `async stop()`, `set_sensitivity(Sensitivity)`, `reset_background()`, `suppress_for(seconds: float)`.
+- `FrameMotionDetector` (`motion.py`): `reset()`, `process_raw_frame(raw_bytes: bytes, now=None) -> MotionResult(triggered, changed_percent, timestamp, sustained)`.
+- `MotionStreamRunner` (`motion.py`): `start()`, `async stop()`, `set_sensitivity(Sensitivity)`, `reset_background()`, `suppress_for(seconds: float)` (invokes `on_motion` when `triggered or sustained`; `CameraWorker` only starts alerts on `triggered` and uses `sustained` to extend `_active_motion_ts`, measuring `cooldown_seconds` from clip end).
 - `CameraRecorder` (`recorder.py`):
   - `mode` property, `is_ring_fresh(max_age_seconds=20.0) -> bool`, `async start(mode=None)`, `async set_mode(RecordingMode)`, `async stop()`.
   - `async capture_snapshot(output_path, prefer_ring=True) -> Path`.
-  - `async record_direct_clip(output_path, duration_seconds) -> Path`.
+  - `async start_post_only_event(snap_path, clip_path, duration_seconds=None, max_duration_seconds=None, last_motion_ts_fn=None) -> Callable[[], Awaitable[Path]]` (single-session dual-output; stops cleanly via `q` on `ffmpeg` `stdin` once `post_seconds` of quiet elapses or `max_clip_seconds` hits).
+  - `async record_direct_clip(output_path, duration_seconds, max_duration_seconds=None, last_motion_ts_fn=None) -> Path`.
   - `async record_manual_or_direct_clip(output_path, duration_seconds) -> Path`.
-  - `async record_motion_clip(output_path) -> Path`.
+  - `async record_motion_clip(output_path, last_motion_ts_fn=None) -> Path`.
   - Helpers: `build_rtsp_input_args(transport="udp", timeout_us="8000000") -> list[str]`, `async stop_ffmpeg_process(proc, timeout=3.0)`, `prune_continuous_recordings(continuous_root, max_gb) -> int`.
 - `CameraHealthMonitor` (`health.py`):
   - `start()`, `async stop()`, `async check_once() -> list[CameraHealthEvent]`, `offline_duration_seconds(cam_id) -> Optional[float]`.
