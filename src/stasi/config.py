@@ -223,6 +223,8 @@ def _derive_short_id(cam_id: str, name: str, raw_short: Optional[str], used: set
         # Common compound German/English words -> crisp 2-4 char handle
         if w0 == "wintergarten":
             candidates.append("wg")
+        elif w0 == "office":
+            candidates.append("ofc")
         candidates.append(w0[:3] if len(w0) > 4 else w0)
         candidates.append(w0[:4])
     candidates.append(normalize_short_id(cam_id))

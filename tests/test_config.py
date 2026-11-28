@@ -73,7 +73,7 @@ def test_derive_short_id_when_omitted(tmp_path: Path) -> None:
     )
     cfg = load_config(cfg_dir / "config.yaml", cfg_dir / "cameras.yaml", env_path=None)
     assert cfg.cameras[0].short_id == "wg"
-    assert cfg.cameras[1].short_id == "off"
+    assert cfg.cameras[1].short_id == "ofc"
 
 
 def test_runtime_state_store_roundtrip(tmp_path: Path) -> None:
