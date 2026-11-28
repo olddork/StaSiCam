@@ -97,29 +97,12 @@ async def stop_ffmpeg_process(proc: Optional[asyncio.subprocess.Process], timeou
             pass
 
 
-async def _stop_ffmpeg_gracefully(proc: Optional[asyncio.subprocess.Process], timeout: float = 6.0) -> None:
+async def _stop_ffmpeg_gracefully(proc: Optional[asyncio.subprocess.Process], timeout: float = 10.0) -> None:
     """
-    Requests a clean MP4 finalization (+faststart moov write + RTSP TEARDOWN) by sending 'q'
-    to ffmpeg's stdin, falling back to SIGINT/SIGTERM only if stdin does not close it in time.
+    Stops a live ffmpeg recording cleanly using a SINGLE SIGINT (never combining stdin 'q' + SIGINT,
+    which triggers 'Immediate exit requested' in ffmpeg and skips MP4 trailer / RTSP TEARDOWN).
     """
-    if not proc or proc.returncode is not None:
-        return
-    if proc.stdin is not None:
-        try:
-            proc.stdin.write(b"q\n")
-            await proc.stdin.drain()
-            proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=timeout)
-            return
-        except asyncio.TimeoutError:
-            pass
-        except Exception:
-            if proc.returncode is not None:
-                return
-    await stop_ffmpeg_process(proc, timeout=3.0)
+    await stop_ffmpeg_process(proc, timeout=timeout)
 
 
 def _is_valid_mp4(path: Path) -> bool:
@@ -666,10 +649,9 @@ class CameraRecorder:
         except OSError:
             pass
 
-        stdin_flags = [] if use_dynamic_stop else ["-nostdin"]
         cmd = [
             self.ffmpeg_bin,
-            *stdin_flags,
+            "-nostdin",
             "-hide_banner",
             "-loglevel",
             "error",
@@ -708,7 +690,7 @@ class CameraRecorder:
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
-            stdin=asyncio.subprocess.PIPE if use_dynamic_stop else asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -776,7 +758,7 @@ class CameraRecorder:
                         )
                         if now >= quiet_target_ts:
                             stopped_dynamically = True
-                            await _stop_ffmpeg_gracefully(proc, timeout=6.0)
+                            await _stop_ffmpeg_gracefully(proc, timeout=10.0)
                             break
                         wait_sec = min(0.5, max(0.05, quiet_target_ts - now))
                         try:
@@ -813,7 +795,7 @@ class CameraRecorder:
 
             clip_ok = (
                 rc == 0 and clip_path.exists() and clip_path.stat().st_size > 1024
-            ) or (stopped_dynamically and rc == 255 and _is_valid_mp4(clip_path))
+            ) or (stopped_dynamically and rc in (0, 255, -2) and _is_valid_mp4(clip_path))
             if clip_ok:
                 elapsed = max(0.0, time.time() - clip_start_ts)
                 logger.info(
@@ -854,10 +836,9 @@ class CameraRecorder:
 
         last_err = ""
         for url in urls:
-            stdin_flags = [] if use_dynamic_stop else ["-nostdin"]
             cmd = [
                 self.ffmpeg_bin,
-                *stdin_flags,
+                "-nostdin",
                 "-hide_banner",
                 "-loglevel",
                 "error",
@@ -892,7 +873,7 @@ class CameraRecorder:
                 clip_start_ts = time.time()
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
-                    stdin=asyncio.subprocess.PIPE,
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                 )
@@ -913,7 +894,7 @@ class CameraRecorder:
                         )
                         if now >= quiet_target_ts:
                             stopped_dynamically = True
-                            await _stop_ffmpeg_gracefully(proc, timeout=6.0)
+                            await _stop_ffmpeg_gracefully(proc, timeout=10.0)
                             break
                         wait_sec = min(0.5, max(0.05, quiet_target_ts - now))
                         try:
@@ -936,7 +917,7 @@ class CameraRecorder:
                     self._last_direct_rtsp_close_ts = time.monotonic()
 
                 if (rc == 0 and output_path.exists() and output_path.stat().st_size > 1024) or (
-                    stopped_dynamically and rc == 255 and _is_valid_mp4(output_path)
+                    stopped_dynamically and rc in (0, 255, -2) and _is_valid_mp4(output_path)
                 ):
                     return output_path
 

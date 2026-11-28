@@ -286,7 +286,7 @@ async def test_post_only_single_session_captures_snapshot_then_clip(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_post_only_dynamic_motion_extends_until_quiet_and_sends_q(tmp_path: Path) -> None:
+async def test_post_only_dynamic_motion_extends_until_quiet_and_stops_cleanly(tmp_path: Path) -> None:
     rec = _make_recorder(tmp_path, pre=4, post=2)
     rec._mode = RecordingMode.POST_ONLY
     snap_path = tmp_path / "dyn_snap.jpg"
@@ -294,34 +294,29 @@ async def test_post_only_dynamic_motion_extends_until_quiet_and_sends_q(tmp_path
 
     clock = [1000.0]
     latest_motion = [1000.0]
-    stdin_writes: list[bytes] = []
+    stop_signals: list[str] = []
     spawned_cmds: list[tuple[str, ...]] = []
-
-    class FakeStdin:
-        def write(self, data: bytes) -> None:
-            stdin_writes.append(data)
-
-        async def drain(self) -> None:
-            return None
-
-        def close(self) -> None:
-            return None
 
     class FakeDynProc:
         def __init__(self, snap_tmp: Path, out_clip: Path) -> None:
             self.returncode: int | None = None
-            self.stdin = FakeStdin()
             self.stderr = asyncio.StreamReader()
             self._out_clip = out_clip
             snap_tmp.write_bytes(b"\xff\xd8" + (b"\x00" * 400) + b"\xff\xd9")
 
+        def send_signal(self, sig: int) -> None:
+            stop_signals.append(f"sig:{sig}")
+
+        def terminate(self) -> None:
+            stop_signals.append("terminate")
+
         async def wait(self) -> int:
-            # Advance simulated clock; once 'q' was written to stdin, finalize clip cleanly
-            if stdin_writes:
+            # Once a single stop signal arrives, simulate ffmpeg 6.1.1 writing moov + RTSP TEARDOWN (rc=255)
+            if stop_signals:
                 self._out_clip.write_bytes(b"\x00\x00\x00\x18ftypmp42moov" + (b"V" * 2048))
-                self.returncode = 0
+                self.returncode = 255
                 self.stderr.feed_eof()
-                return 0
+                return 255
             clock[0] += 1.0
             # Simulate ongoing person movement up to t=1004.0 (4s past initial trigger)
             if clock[0] <= 1004.0:
@@ -346,15 +341,15 @@ async def test_post_only_dynamic_motion_extends_until_quiet_and_sends_q(tmp_path
             last_motion_ts_fn=lambda: latest_motion[0],
         )
         assert snap_path.exists()
-        # Hard safety cap (-t 30) passed to ffmpeg while stdin stays open (no -nostdin)
-        assert "-nostdin" not in spawned_cmds[0]
+        # Must use -nostdin + single SIGINT/terminate (never 'q' + SIGINT double-interrupt!)
+        assert "-nostdin" in spawned_cmds[0]
         assert spawned_cmds[0][spawned_cmds[0].index("-t") + 1] == "30"
 
         final_clip = await finish_clip()
         assert final_clip == clip_path
         # Must NOT stop at t=1002 (initial post=2s); must extend until t=1006 (latest_motion 1004 + 2s quiet)
         assert clock[0] >= 1006.0
-        assert stdin_writes == [b"q\n"]
+        assert len(stop_signals) == 1
 
 
 @pytest.mark.asyncio
@@ -488,3 +483,97 @@ async def test_worker_ignores_sustain_when_idle_and_measures_cooldown_from_clip_
         )
         assert len(alerts) == 2
         await alerts[1].clip_task
+
+
+@pytest.mark.asyncio
+async def test_worker_backs_off_on_rtsp_failure_and_wakes_motion_on_manual_snapshot(
+    tmp_path: Path,
+) -> None:
+    from stasi.camera.motion import MotionResult
+    from stasi.camera.worker import CameraWorker, MotionAlertEvent
+    from stasi.config import MotionConfig, RuntimeStateStore
+
+    cam = CameraConfig(
+        id="cam1",
+        short_id="wg",
+        name="Wintergarten",
+        main_rtsp="rtsp://127.0.0.1/main",
+        sub_rtsp="rtsp://127.0.0.1/sub",
+        recording_mode=RecordingMode.POST_ONLY,
+        motion=MotionConfig(cooldown_seconds=5),
+    )
+    alerts: list[MotionAlertEvent] = []
+
+    async def on_alert(ev: MotionAlertEvent) -> None:
+        alerts.append(ev)
+
+    worker = CameraWorker(
+        cam_cfg=cam,
+        rec_settings=RecordingSettings(default_mode=RecordingMode.POST_ONLY),
+        ffmpeg_bin="ffmpeg",
+        spool_dir=tmp_path / "spool",
+        ram_dir=tmp_path / "ram",
+        continuous_dir=tmp_path / "cont",
+        state_store=RuntimeStateStore(tmp_path / "state.json"),
+        on_motion_alert=on_alert,
+    )
+
+    attempts = [0]
+    should_fail = [True]
+
+    async def flaky_post_only(snap_path: Path, clip_path: Path, **_kwargs):
+        attempts[0] += 1
+        if should_fail[0]:
+            raise RuntimeError("[cam1] Snapshot failed: Invalid data found when processing input")
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
+        snap_path.write_bytes(b"\xff\xd8\xff\xd9")
+
+        async def _finish() -> Path:
+            clip_path.write_bytes(b"K" * 2048)
+            return clip_path
+
+        return _finish
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(worker.recorder, "start_post_only_event", flaky_post_only)
+        mp.setattr("stasi.camera.worker.time.time", lambda: 500.0)
+
+        # 1. First RTSP rejection triggers 60s backoff (until t=560.0)
+        await worker._handle_motion_frame(
+            MotionResult(triggered=True, sustained=True, changed_percent=8.0, timestamp=500.0)
+        )
+        assert attempts[0] == 1
+        assert len(alerts) == 0
+
+        # 2. Motion 6s and 30s later MUST NOT hammer the wedged RTSP server!
+        for ts in (506.0, 515.0, 540.0, 559.0):
+            await worker._handle_motion_frame(
+                MotionResult(triggered=True, sustained=True, changed_percent=8.0, timestamp=ts)
+            )
+        assert attempts[0] == 1
+
+        # 3. Once 60s backoff expires (t=561.0) and camera recovered, capture succeeds & resets backoff
+        should_fail[0] = False
+        mp.setattr("stasi.camera.worker.time.time", lambda: 561.0)
+        await worker._handle_motion_frame(
+            MotionResult(triggered=True, sustained=True, changed_percent=8.0, timestamp=561.0)
+        )
+        assert attempts[0] == 2
+        assert len(alerts) == 1
+        await alerts[0].clip_task
+        assert worker._consecutive_clip_failures == 0
+
+    # 4. Manual snapshot while motion_runner.online is False wakes motion reconnect immediately
+    woke = [False]
+
+    async def fake_snap(path: Path, prefer_ring: bool = True) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\xff\xd8\xff\xd9")
+        return path
+
+    with pytest.MonkeyPatch.context() as mp:
+        worker.motion_runner.online = False
+        mp.setattr(worker.recorder, "capture_snapshot", fake_snap)
+        mp.setattr(worker.motion_runner, "wake_reconnect", lambda: woke.__setitem__(0, True))
+        await worker.take_snapshot()
+        assert woke[0] is True

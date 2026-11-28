@@ -149,10 +149,15 @@ class MotionStreamRunner:
         self._task: Optional[asyncio.Task[None]] = None
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
         self.online = False
         self.last_frame_ts: float = 0.0
         self.last_error: str = ""
         self._suppress_until_ts: float = 0.0
+
+    def wake_reconnect(self) -> None:
+        """Immediately wakes the substream reconnect sleep (e.g. after an on-demand snapshot succeeds)."""
+        self._wake_event.set()
 
     def set_sensitivity(self, sensitivity: Sensitivity) -> None:
         self.detector.sensitivity = sensitivity
@@ -323,7 +328,18 @@ class MotionStreamRunner:
                         suffix,
                     )
                     backoff = min(75.0, backoff * 1.6)
+                self._wake_event.clear()
+                stop_wait = asyncio.create_task(self._stop_event.wait())
+                wake_wait = asyncio.create_task(self._wake_event.wait())
                 try:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
-                except asyncio.TimeoutError:
-                    pass
+                    done, _ = await asyncio.wait(
+                        {stop_wait, wake_wait},
+                        timeout=delay,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if wake_wait in done and not self._stop_event.is_set():
+                        backoff = 2.0
+                        logger.info("[%s] Waking motion substream reconnect immediately", self.cam_id)
+                finally:
+                    stop_wait.cancel()
+                    wake_wait.cancel()

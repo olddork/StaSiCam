@@ -104,6 +104,8 @@ class CameraWorker:
 
         self._last_alert_ts: float = 0.0
         self._active_motion_ts: float = 0.0
+        self._consecutive_clip_failures: int = 0
+        self._failure_backoff_until_ts: float = 0.0
         self._muted_until_ts: float = saved_mute if saved_mute > time.time() else 0.0
         self._ptz_suppress_until_ts: float = 0.0
         self._handling_event = False
@@ -266,12 +268,18 @@ class CameraWorker:
 
     async def take_snapshot(self, kind: str = "manual") -> Path:
         path = self._event_file_path(kind=kind, ext="jpg")
-        return await self.recorder.capture_snapshot(path)
+        snap = await self.recorder.capture_snapshot(path)
+        if not self.motion_runner.online:
+            self.motion_runner.wake_reconnect()
+        return snap
 
     async def record_manual_clip(self, duration_seconds: Optional[int] = None) -> Path:
         dur = duration_seconds or self.rec_settings.manual_clip_seconds
         path = self._event_file_path(kind="manual", ext="mp4")
-        return await self.recorder.record_manual_or_direct_clip(path, dur)
+        clip = await self.recorder.record_manual_or_direct_clip(path, dur)
+        if not self.motion_runner.online:
+            self.motion_runner.wake_reconnect()
+        return clip
 
     async def _sync_clock_background(self) -> None:
         try:
@@ -296,6 +304,21 @@ class CameraWorker:
             self.offline_since_ts = time.time()
         logger.info("[%s] Stream status -> %s", self.id, "ONLINE" if online else "OFFLINE")
 
+    def _record_capture_failure(self) -> None:
+        self._consecutive_clip_failures += 1
+        backoff_sec = min(300.0, 60.0 * (2 ** (self._consecutive_clip_failures - 1)))
+        self._failure_backoff_until_ts = time.time() + backoff_sec
+        logger.warning(
+            "[%s] Backing off motion capture for %.0fs after RTSP failure (#%d)",
+            self.id,
+            backoff_sec,
+            self._consecutive_clip_failures,
+        )
+
+    def _record_capture_success(self) -> None:
+        self._consecutive_clip_failures = 0
+        self._failure_backoff_until_ts = 0.0
+
     async def _handle_motion_frame(self, result: MotionResult) -> None:
         now_ts = result.timestamp
         if not self.armed:
@@ -309,6 +332,8 @@ class CameraWorker:
                 self._active_motion_ts = max(self._active_motion_ts, now_ts)
             return
         if not result.triggered:
+            return
+        if now_ts < self._failure_backoff_until_ts:
             return
         if (now_ts - self._last_alert_ts) < self.cfg.motion.cooldown_seconds:
             return
@@ -339,8 +364,14 @@ class CameraWorker:
 
                 async def _record_clip_safe() -> Optional[Path]:
                     try:
-                        return await finish_clip()
+                        clip_res = await finish_clip()
+                        if clip_res is not None:
+                            self._record_capture_success()
+                        else:
+                            self._record_capture_failure()
+                        return clip_res
                     except Exception:
+                        self._record_capture_failure()
                         logger.exception("[%s] Failed recording motion clip", self.id)
                         return None
                     finally:
@@ -351,11 +382,17 @@ class CameraWorker:
 
                 async def _record_clip_safe() -> Optional[Path]:
                     try:
-                        return await self.recorder.record_motion_clip(
+                        clip_res = await self.recorder.record_motion_clip(
                             clip_path,
                             last_motion_ts_fn=motion_ts_fn,
                         )
+                        if clip_res is not None:
+                            self._record_capture_success()
+                        else:
+                            self._record_capture_failure()
+                        return clip_res
                     except Exception:
+                        self._record_capture_failure()
                         logger.exception("[%s] Failed recording motion clip", self.id)
                         return None
                     finally:
@@ -376,6 +413,7 @@ class CameraWorker:
             )
             await self.on_motion_alert(event)
         except Exception:
+            self._record_capture_failure()
             self._last_alert_ts = time.time()
             self._handling_event = False
             logger.exception("[%s] Failed handling motion event", self.id)

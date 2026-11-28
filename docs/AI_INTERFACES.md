@@ -192,11 +192,11 @@ All Telegram UI lives in `src/stasi/bot/telegram_bot.py`:
   - Capture: `async take_snapshot(kind="manual") -> Path`, `async record_manual_clip(duration_seconds=None) -> Path`.
 - `MotionAlertEvent(cam_id, cam_name, timestamp, changed_percent, snapshot_path, clip_task: asyncio.Task[Optional[Path]], short_id="")`.
 - `FrameMotionDetector` (`motion.py`): `reset()`, `process_raw_frame(raw_bytes: bytes, now=None) -> MotionResult(triggered, changed_percent, timestamp, sustained)`.
-- `MotionStreamRunner` (`motion.py`): `start()`, `async stop()`, `set_sensitivity(Sensitivity)`, `reset_background()`, `suppress_for(seconds: float)` (invokes `on_motion` when `triggered or sustained`; `CameraWorker` only starts alerts on `triggered` and uses `sustained` to extend `_active_motion_ts`, measuring `cooldown_seconds` from clip end).
+- `MotionStreamRunner` (`motion.py`): `start()`, `async stop()`, `wake_reconnect()`, `set_sensitivity(Sensitivity)`, `reset_background()`, `suppress_for(seconds: float)` (invokes `on_motion` when `triggered or sustained`; `CameraWorker` only starts alerts on `triggered`, uses `sustained` to extend `_active_motion_ts`, measures `cooldown_seconds` from clip end, and applies escalating `60s -> 300s` backoff on RTSP capture failure).
 - `CameraRecorder` (`recorder.py`):
   - `mode` property, `is_ring_fresh(max_age_seconds=20.0) -> bool`, `async start(mode=None)`, `async set_mode(RecordingMode)`, `async stop()`.
   - `async capture_snapshot(output_path, prefer_ring=True) -> Path`.
-  - `async start_post_only_event(snap_path, clip_path, duration_seconds=None, max_duration_seconds=None, last_motion_ts_fn=None) -> Callable[[], Awaitable[Path]]` (single-session dual-output; stops cleanly via `q` on `ffmpeg` `stdin` once `post_seconds` of quiet elapses or `max_clip_seconds` hits).
+  - `async start_post_only_event(snap_path, clip_path, duration_seconds=None, max_duration_seconds=None, last_motion_ts_fn=None) -> Callable[[], Awaitable[Path]]` (single-session dual-output; stops cleanly via a single `SIGINT` with `-nostdin` once `post_seconds` of quiet elapses or `max_clip_seconds` hits).
   - `async record_direct_clip(output_path, duration_seconds, max_duration_seconds=None, last_motion_ts_fn=None) -> Path`.
   - `async record_manual_or_direct_clip(output_path, duration_seconds) -> Path`.
   - `async record_motion_clip(output_path, last_motion_ts_fn=None) -> Path`.
