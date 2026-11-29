@@ -47,6 +47,7 @@ def test_load_example_configs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert cfg.recording.default_mode == RecordingMode.PRE_POST
     assert cfg.recording.post_seconds == 10
     assert cfg.recording.max_clip_seconds == 60
+    assert cfg.recording.audio_fix == "dedup_pcma_16k"
     assert len(cfg.cameras) == 3
     enabled = [c for c in cfg.cameras if c.enabled]
     assert len(enabled) == 2

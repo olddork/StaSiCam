@@ -214,3 +214,103 @@ async def test_telegram_bot_sends_formatted_offline_and_recovery_messages(tmp_pa
     assert "RTSP daemon wedged" in fake_api.sent_messages[0]["text"]
     assert "Camera Back Online" in fake_api.sent_messages[1]["text"]
     assert "10m" in fake_api.sent_messages[1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_health_monitor_emits_debounced_rtsp_warning_and_logs_filter(tmp_path: Path) -> None:
+    cam = _make_worker(tmp_path)
+    cam.motion_runner.online = True
+    now = [5000.0]
+    events: list[CameraHealthEvent] = []
+
+    async def on_event(ev: CameraHealthEvent) -> None:
+        events.append(ev)
+
+    monitor = CameraHealthMonitor(
+        cameras={cam.id: cam},
+        settings=HealthSettings(
+            enabled=True,
+            error_burst_threshold=3,
+            error_burst_window_seconds=600,
+            error_alert_cooldown_seconds=900,
+        ),
+        on_health_event=on_event,
+        clock=lambda: now[0],
+    )
+
+    # 2 errors < threshold 3 -> no warning
+    cam.record_rtsp_error("Error opening input: Invalid data found", now=5010.0)
+    cam.record_rtsp_error("Error opening input: Invalid data found", now=5030.0)
+    now[0] = 5040.0
+    await monitor.check_once()
+    assert events == []
+
+    # 3rd error within 600s -> emits ONE warning event
+    cam.record_rtsp_error("Motion clip cut short by camera stream EOF after 0.4s", now=5060.0)
+    now[0] = 5070.0
+    await monitor.check_once()
+    assert len(events) == 1
+    assert events[0].event_type == "warning"
+    assert events[0].error_count == 3
+    assert "cut short" in events[0].diagnosis
+
+    # Within 900s cooldown -> does NOT spam even if another error arrives
+    cam.record_rtsp_error("Another transient error", now=5200.0)
+    now[0] = 5210.0
+    await monitor.check_once()
+    assert len(events) == 1
+
+    # Past 900s cooldown without new errors -> still does NOT re-alert on stale errors
+    now[0] = 6000.0
+    await monitor.check_once()
+    assert len(events) == 1
+
+    # Fresh burst after cooldown -> alerts again
+    cam.record_rtsp_error("Burst 2 err 1", now=6010.0)
+    cam.record_rtsp_error("Burst 2 err 2", now=6020.0)
+    cam.record_rtsp_error("Burst 2 err 3", now=6030.0)
+    now[0] = 6040.0
+    await monitor.check_once()
+    assert len(events) == 2
+    assert events[1].event_type == "warning"
+    assert events[1].error_count == 3
+
+    # Verify Telegram warning formatting + /logs file filtering
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "stasi.log").write_text(
+        "2026-11-28 20:00:01 [INFO] stasi.camera.worker: [cam1] Stream status -> ONLINE\n"
+        "2026-11-28 20:00:15 [WARNING] stasi.camera.recorder: [cam1] Motion clip cut short\n"
+        "2026-11-28 20:00:20 [INFO] stasi.camera.worker: [cam2] Stream status -> ONLINE\n",
+        encoding="utf-8",
+    )
+    cfg = StaSiConfig(
+        app=AppSettings(data_dir=tmp_path / "data", log_dir=log_dir, ram_buffer_dir=tmp_path / "ram"),
+        telegram=TelegramSettings(bot_token="123:TEST", allowed_chat_ids=[777]),
+        recording=RecordingSettings(),
+        storage=StorageSettings(),
+        cameras=[cam.cfg],
+        base_dir=tmp_path,
+    )
+    queue = UploadQueueManager(
+        db_path=tmp_path / "q2.db",
+        spool_dir=tmp_path / "spool",
+        backend=_DummyBackend(),
+        settings=SpoolSettings(),
+    )
+    bot = StaSiTelegramBot(config=cfg, cameras={cam.id: cam}, upload_queue=queue)
+    fake_api = _FakeBotAPI()
+    bot._app = SimpleNamespace(bot=fake_api)  # type: ignore[assignment]
+
+    await bot.send_camera_health_alert(events[0])
+    assert len(fake_api.sent_messages) == 1
+    assert "Camera RTSP Warning" in fake_api.sent_messages[0]["text"]
+    assert "3 errors" in fake_api.sent_messages[0]["text"]
+
+    err_msg = bot._format_logs_message(filter_key="err", limit=20)
+    assert "Motion clip cut short" in err_msg
+    assert "[cam2]" not in err_msg
+
+    cam_msg = bot._format_logs_message(filter_key="cam1", limit=20)
+    assert "[cam1]" in cam_msg
+    assert "[cam2]" not in cam_msg

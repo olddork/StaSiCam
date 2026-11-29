@@ -77,7 +77,7 @@ try {
         throw "scp upload failed with exit code $LASTEXITCODE"
     }
 
-    & ssh $Target "tar -xzf ${RemoteArchive} -C ${RemoteDir} && rm -f ${RemoteArchive} && sed -i 's/\r$//' ${RemoteDir}/deploy/setup_linux_host.sh ${RemoteDir}/deploy/stasi.service.template"
+    & ssh $Target "tar -xzf ${RemoteArchive} -C ${RemoteDir} && rm -f ${RemoteArchive} && sed -i 's/\r$//' ${RemoteDir}/deploy/setup_linux_host.sh ${RemoteDir}/deploy/stasi.service.template && chmod +x ${RemoteDir}/deploy/*.sh"
     if ($LASTEXITCODE -ne 0) {
         throw "Remote extract failed with exit code $LASTEXITCODE"
     }

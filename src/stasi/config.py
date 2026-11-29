@@ -84,13 +84,23 @@ def _parse_chat_ids(raw: Any) -> list[int]:
     return []
 
 
+VALID_RTSP_TRANSPORTS = ("udp", "tcp", "proxy")
+VALID_AUDIO_FIXES = ("dedup_pcma_16k", "none", "mute")
+
+
 @dataclass
 class AppSettings:
     data_dir: Path = Path("./data")
+    log_dir: Path = Path("./logs")
+    log_max_mb: float = 2.0
+    log_backup_count: int = 5
     ram_buffer_dir: Path = Path("/dev/shm/stasi")
     ffmpeg_bin: str = "ffmpeg"
     log_level: str = "INFO"
     rtsp_transport: str = "udp"
+    mediamtx_rtsp_base: str = ""
+    mediamtx_api_url: str = "http://127.0.0.1:9997"
+    mediamtx_upstream_transport: str = "udp"
 
     def resolved_ram_buffer_dir(self) -> Path:
         """Use /dev/shm on Linux when available; otherwise fall back inside data_dir."""
@@ -107,6 +117,9 @@ class HealthSettings:
     offline_grace_seconds: int = 120
     startup_grace_seconds: int = 90
     notify_recovery: bool = True
+    error_burst_threshold: int = 3
+    error_burst_window_seconds: int = 600
+    error_alert_cooldown_seconds: int = 900
 
 
 @dataclass
@@ -128,6 +141,7 @@ class RecordingSettings:
     continuous_segment_seconds: int = 300
     max_continuous_gb: float = 200.0
     manual_clip_seconds: int = 15
+    audio_fix: str = "dedup_pcma_16k"
 
 
 @dataclass
@@ -195,6 +209,7 @@ class CameraConfig:
     enabled: bool = True
     recording_mode: Optional[RecordingMode] = None
     rtsp_transport: Optional[str] = None
+    audio_fix: Optional[str] = None
     armed: bool = True
     motion: MotionConfig = field(default_factory=MotionConfig)
     ptz: PTZConfig = field(default_factory=PTZConfig)
@@ -286,14 +301,27 @@ def load_config(
 
     app_raw = raw_cfg.get("app", {})
     raw_transport = str(app_raw.get("rtsp_transport", "udp")).strip().lower()
-    if raw_transport not in ("udp", "tcp"):
-        raise ValueError(f"Unsupported app.rtsp_transport: {raw_transport!r} (expected 'udp' or 'tcp')")
+    if raw_transport not in VALID_RTSP_TRANSPORTS:
+        raise ValueError(
+            f"Unsupported app.rtsp_transport: {raw_transport!r} (expected one of {VALID_RTSP_TRANSPORTS})"
+        )
+    mtx_up = str(app_raw.get("mediamtx_upstream_transport", "udp")).strip().lower()
+    if mtx_up not in ("tcp", "udp", "automatic"):
+        raise ValueError(
+            f"Unsupported app.mediamtx_upstream_transport: {mtx_up!r} (expected 'tcp', 'udp', or 'automatic')"
+        )
     app_settings = AppSettings(
         data_dir=Path(app_raw.get("data_dir", "./data")),
+        log_dir=Path(app_raw.get("log_dir", "./logs")),
+        log_max_mb=max(0.5, float(app_raw.get("log_max_mb", 2.0))),
+        log_backup_count=max(1, int(app_raw.get("log_backup_count", 5))),
         ram_buffer_dir=Path(app_raw.get("ram_buffer_dir", "/dev/shm/stasi")),
         ffmpeg_bin=str(app_raw.get("ffmpeg_bin", "ffmpeg")),
         log_level=str(app_raw.get("log_level", "INFO")).upper(),
         rtsp_transport=raw_transport,
+        mediamtx_rtsp_base=str(app_raw.get("mediamtx_rtsp_base", "")).strip(),
+        mediamtx_api_url=str(app_raw.get("mediamtx_api_url", "http://127.0.0.1:9997")).strip(),
+        mediamtx_upstream_transport=mtx_up,
     )
 
     health_raw = raw_cfg.get("health", {}) or {}
@@ -303,6 +331,9 @@ def load_config(
         offline_grace_seconds=max(10, int(health_raw.get("offline_grace_seconds", 120))),
         startup_grace_seconds=max(10, int(health_raw.get("startup_grace_seconds", 90))),
         notify_recovery=bool(health_raw.get("notify_recovery", True)),
+        error_burst_threshold=max(0, int(health_raw.get("error_burst_threshold", 3))),
+        error_burst_window_seconds=max(30, int(health_raw.get("error_burst_window_seconds", 600))),
+        error_alert_cooldown_seconds=max(60, int(health_raw.get("error_alert_cooldown_seconds", 900))),
     )
 
     tg_raw = raw_cfg.get("telegram", {})
@@ -321,6 +352,11 @@ def load_config(
 
     rec_raw = raw_cfg.get("recording", {})
     post_sec = max(1, int(rec_raw.get("post_seconds", 10)))
+    raw_audio_fix = str(rec_raw.get("audio_fix", "dedup_pcma_16k")).strip().lower()
+    if raw_audio_fix not in VALID_AUDIO_FIXES:
+        raise ValueError(
+            f"Unsupported recording.audio_fix: {raw_audio_fix!r} (expected one of {VALID_AUDIO_FIXES})"
+        )
     recording_settings = RecordingSettings(
         default_mode=RecordingMode(rec_raw.get("default_mode", "pre_post")),
         pre_seconds=max(0, int(rec_raw.get("pre_seconds", 6))),
@@ -330,6 +366,7 @@ def load_config(
         continuous_segment_seconds=max(30, int(rec_raw.get("continuous_segment_seconds", 300))),
         max_continuous_gb=float(rec_raw.get("max_continuous_gb", 200.0)),
         manual_clip_seconds=max(3, int(rec_raw.get("manual_clip_seconds", 15))),
+        audio_fix=raw_audio_fix,
     )
 
     st_raw = raw_cfg.get("storage", {})
@@ -412,9 +449,18 @@ def load_config(
         cam_transport: Optional[str] = None
         if cam_transport_raw is not None and str(cam_transport_raw).strip():
             cam_transport = str(cam_transport_raw).strip().lower()
-            if cam_transport not in ("udp", "tcp"):
+            if cam_transport not in VALID_RTSP_TRANSPORTS:
                 raise ValueError(
-                    f"Unsupported rtsp_transport for {cam_id}: {cam_transport!r} (expected 'udp' or 'tcp')"
+                    f"Unsupported rtsp_transport for {cam_id}: {cam_transport!r} (expected one of {VALID_RTSP_TRANSPORTS})"
+                )
+
+        cam_audio_fix_raw = item.get("audio_fix")
+        cam_audio_fix: Optional[str] = None
+        if cam_audio_fix_raw is not None and str(cam_audio_fix_raw).strip():
+            cam_audio_fix = str(cam_audio_fix_raw).strip().lower()
+            if cam_audio_fix not in VALID_AUDIO_FIXES:
+                raise ValueError(
+                    f"Unsupported audio_fix for {cam_id}: {cam_audio_fix!r} (expected one of {VALID_AUDIO_FIXES})"
                 )
 
         cameras.append(
@@ -427,6 +473,7 @@ def load_config(
                 enabled=bool(item.get("enabled", True)),
                 recording_mode=rec_mode,
                 rtsp_transport=cam_transport,
+                audio_fix=cam_audio_fix,
                 armed=bool(item.get("armed", True)),
                 motion=motion_cfg,
                 ptz=ptz_cfg,

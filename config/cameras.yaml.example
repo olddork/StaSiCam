@@ -13,6 +13,10 @@ cameras:
     sub_rtsp: "rtsp://${CAM_USER}:${CAM_PASS}@192.168.178.51:554/live/ch00_1"
     # Optional override: "pre_post", "post_only", or "continuous" (defaults to config.yaml)
     recording_mode: null
+    # Optional override: "proxy" (MediaMTX), "udp", or "tcp" (defaults to config.yaml)
+    rtsp_transport: null
+    # Optional override: "dedup_pcma_16k" (Jooan/Cam720), "none" (Reolink/Tapo/Hikvision), or "mute"
+    audio_fix: null
     armed: true
 
     motion:

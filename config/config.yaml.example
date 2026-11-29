@@ -3,6 +3,10 @@
 app:
   # Directory on the local SSD for spool, SQLite queue, state, and continuous recordings
   data_dir: "./data"
+  # Directory for rotating text logs (logs/stasi.log)
+  log_dir: "./logs"
+  log_max_mb: 2.0
+  log_backup_count: 5
   # Fast RAM disk for rolling pre-motion ring buffer (uses /dev/shm on Linux -> zero SSD wear)
   # On Windows or systems without /dev/shm, automatically falls back to <data_dir>/ram_buffer
   ram_buffer_dir: "/dev/shm/stasi"
@@ -10,8 +14,11 @@ app:
   ffmpeg_bin: "ffmpeg"
   # Logging level: DEBUG, INFO, WARNING, ERROR
   log_level: "INFO"
-  # Default RTSP transport ("udp" keeps LIVE555 cameras alive via RTCP; "tcp" if behind strict NAT)
+  # Default RTSP transport: "udp" (direct), "tcp" (direct), or "proxy" (via local MediaMTX on 127.0.0.1:8554)
   rtsp_transport: "udp"
+  mediamtx_rtsp_base: "rtsp://127.0.0.1:8554"
+  mediamtx_api_url: "http://127.0.0.1:9997"
+  mediamtx_upstream_transport: "udp"
 
 health:
   # Periodically verify cameras are online and send a Telegram alert once a camera stays offline
@@ -23,6 +30,10 @@ health:
   startup_grace_seconds: 90
   # Also send a Telegram notice when an alerted camera recovers
   notify_recovery: true
+  # Send a debounced Telegram warning if a camera logs >= N RTSP/capture errors within window_seconds (0 = off)
+  error_burst_threshold: 3
+  error_burst_window_seconds: 600
+  error_alert_cooldown_seconds: 900
 
 telegram:
   # Token and allowed chat IDs are read from .env by default
@@ -55,6 +66,11 @@ recording:
   max_continuous_gb: 200.0
   # On-demand manual recording clip duration from Telegram button
   manual_clip_seconds: 15
+  # Audio repair mode:
+  #   - "dedup_pcma_16k" : Fixes budget IPC cameras that duplicate every 640B 16kHz A-law packet (and MediaMTX 8kHz rewrite)
+  #   - "none"           : Standard AAC pass-through encoding (use for standard cameras like Reolink/Tapo/Hikvision)
+  #   - "mute"           : Strip audio completely (-an)
+  audio_fix: "dedup_pcma_16k"
 
 storage:
   # Primary cloud backend: "gdrive" (direct Python API), "local_copy" (e.g. pCloud mount), or "none"

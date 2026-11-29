@@ -577,3 +577,193 @@ async def test_worker_backs_off_on_rtsp_failure_and_wakes_motion_on_manual_snaps
         mp.setattr(worker.motion_runner, "wake_reconnect", lambda: woke.__setitem__(0, True))
         await worker.take_snapshot()
         assert woke[0] is True
+
+
+@pytest.mark.asyncio
+async def test_post_only_flags_premature_camera_stream_eof_and_notifies_error(tmp_path: Path) -> None:
+    errors: list[str] = []
+    cam = CameraConfig(
+        id="cam1",
+        short_id="wg",
+        name="Wintergarten",
+        main_rtsp="rtsp://127.0.0.1/main",
+        sub_rtsp="rtsp://127.0.0.1/sub",
+    )
+    rec = CameraRecorder(
+        cam=cam,
+        rec_settings=RecordingSettings(default_mode=RecordingMode.POST_ONLY, post_seconds=10, max_clip_seconds=60),
+        ffmpeg_bin="ffmpeg",
+        ram_dir=tmp_path / "ram",
+        continuous_dir=tmp_path / "cont",
+        on_error=errors.append,
+    )
+    snap_path = tmp_path / "short_snap.jpg"
+    clip_path = tmp_path / "short_clip.mp4"
+    clock = [3000.0]
+
+    class PrematureEofProc:
+        def __init__(self, snap_tmp: Path, out_clip: Path) -> None:
+            self.returncode: int | None = None
+            self.stderr = asyncio.StreamReader()
+            self._out_clip = out_clip
+            snap_tmp.write_bytes(b"\xff\xd8" + (b"\x00" * 400) + b"\xff\xd9")
+
+        async def wait(self) -> int:
+            # Simulate camera dropping TCP stream after 0.4s with valid MP4 header (rc=0)
+            clock[0] += 0.4
+            self._out_clip.write_bytes(b"\x00\x00\x00\x18ftypmp42moov" + (b"X" * 2048))
+            self.returncode = 0
+            self.stderr.feed_eof()
+            return 0
+
+    async def fake_exec(*cmd: str, **_kwargs) -> PrematureEofProc:
+        snap_tmp_arg = Path(cmd[cmd.index("-update") + 5])
+        clip_arg = Path(cmd[-1])
+        return PrematureEofProc(snap_tmp_arg, clip_arg)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("stasi.camera.recorder.asyncio.create_subprocess_exec", fake_exec)
+        mp.setattr("stasi.camera.recorder.time.time", lambda: clock[0])
+        finish_clip = await rec.start_post_only_event(
+            snap_path,
+            clip_path,
+            duration_seconds=10,
+            max_duration_seconds=60,
+            last_motion_ts_fn=lambda: 3000.0,
+        )
+        out = await finish_clip()
+
+    assert out == clip_path
+    assert rec.last_clip_truncated is True
+    assert len(errors) == 1
+    assert "cut short" in errors[0]
+
+
+@pytest.mark.asyncio
+async def test_worker_live_switches_between_mediamtx_proxy_and_direct_udp(tmp_path: Path) -> None:
+    from stasi.camera.mediamtx import MediaMTXClient
+    from stasi.camera.recorder import build_rtsp_input_args
+    from stasi.camera.worker import CameraWorker, MotionAlertEvent
+    from stasi.config import RuntimeStateStore
+
+    cam = CameraConfig(
+        id="cam1",
+        short_id="wg",
+        name="Wintergarten",
+        main_rtsp="rtsp://192.168.1.10:554/main",
+        sub_rtsp="rtsp://192.168.1.10:554/sub",
+        recording_mode=RecordingMode.POST_ONLY,
+    )
+
+    async def noop(_ev: MotionAlertEvent) -> None:
+        pass
+
+    mtx = MediaMTXClient(api_url="http://127.0.0.1:9997", rtsp_base="rtsp://127.0.0.1:8554")
+    api_calls: list[tuple[str, str]] = []
+
+    def fake_req(method: str, path: str, payload=None, timeout: float = 3.0) -> tuple[int, str]:
+        api_calls.append((method, path))
+        if method == "PATCH":
+            return 404, "not found"
+        return 200, '{"status":"ok"}'
+
+    mtx._request_sync = fake_req  # type: ignore[method-assign]
+    state = RuntimeStateStore(tmp_path / "state.json")
+    worker = CameraWorker(
+        cam_cfg=cam,
+        rec_settings=RecordingSettings(default_mode=RecordingMode.POST_ONLY),
+        ffmpeg_bin="ffmpeg",
+        spool_dir=tmp_path / "spool",
+        ram_dir=tmp_path / "ram",
+        continuous_dir=tmp_path / "cont",
+        state_store=state,
+        on_motion_alert=noop,
+        rtsp_transport="udp",
+        mediamtx=mtx,
+    )
+
+    # 1. Switch Direct UDP -> Proxy: registers cam1_main + cam1_sub and points ffmpeg at 127.0.0.1:8554 over TCP
+    await worker.set_rtsp_transport("proxy")
+    assert worker.rtsp_transport == "proxy"
+    assert worker.recorder.main_rtsp == "rtsp://127.0.0.1:8554/cam1_main"
+    assert worker.motion_runner.rtsp_url == "rtsp://127.0.0.1:8554/cam1_sub"
+    assert ("POST", "/v3/config/paths/add/cam1_main") in api_calls
+    assert ("POST", "/v3/config/paths/add/cam1_sub") in api_calls
+    assert state.get_camera_state("cam1")["rtsp_transport"] == "proxy"
+    assert build_rtsp_input_args("proxy")[1] == "tcp"
+
+    # 2. Switch Proxy -> Direct UDP: deletes MediaMTX paths (frees camera slots!) & restores camera URLs
+    api_calls.clear()
+    await worker.set_rtsp_transport("udp")
+    assert worker.rtsp_transport == "udp"
+    assert worker.recorder.main_rtsp == "rtsp://192.168.1.10:554/main"
+    assert worker.motion_runner.rtsp_url == "rtsp://192.168.1.10:554/sub"
+    assert ("DELETE", "/v3/config/paths/delete/cam1_main") in api_calls
+    assert ("DELETE", "/v3/config/paths/delete/cam1_sub") in api_calls
+    assert state.get_camera_state("cam1")["rtsp_transport"] == "udp"
+
+
+def test_audio_fix_modes_build_expected_ffmpeg_args(tmp_path: Path) -> None:
+    rec_default = _make_recorder(tmp_path)
+    cmd_default = rec_default._build_ring_cmd(100)
+    assert "-af" in cmd_default
+    assert cmd_default[cmd_default.index("-af") + 1] == "aselect='not(mod(n,2))',asetrate=16000,asetpts=N/SR/TB"
+
+    rec_default.cam.audio_fix = "none"
+    cmd_none = rec_default._build_ring_cmd(101)
+    assert "-af" not in cmd_none
+    assert "-c:a" in cmd_none and cmd_none[cmd_none.index("-c:a") + 1] == "aac"
+
+    rec_default.cam.audio_fix = "mute"
+    cmd_mute = rec_default._build_ring_cmd(102)
+    assert "-an" in cmd_mute
+    assert "-c:a" not in cmd_mute
+
+
+@pytest.mark.asyncio
+async def test_manual_clip_in_pre_post_skips_past_pre_segment_and_trims_to_requested_duration(
+    tmp_path: Path,
+) -> None:
+    rec = _make_recorder(tmp_path, pre=6, post=10)
+    clock = [5000.0]
+    # Existing completed ring segments from before the user tapped "Clip (15s)"
+    _write_seg(rec.ring_dir, "seg_9000_000001.ts", 4991.0)
+    _write_seg(rec.ring_dir, "seg_9000_000002.ts", 4997.0)
+
+    captured_cmds: list[list[str]] = []
+
+    async def fake_run_ffmpeg(cmd: list[str], timeout: float) -> tuple[int, str]:
+        captured_cmds.append(cmd)
+        out = Path(cmd[-1])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"M" * 4096)
+        return 0, ""
+
+    orig_sleep = asyncio.sleep
+    # Realistic 6s camera GOP closing times after seg_000002 closed at t=4997.0: 5003, 5009, 5015
+    close_times = [5003.0, 5009.0, 5015.0, 5021.0]
+    step = [0]
+
+    async def fake_sleep(_delay: float) -> None:
+        idx = step[0]
+        step[0] += 1
+        clock[0] = close_times[idx]
+        _write_seg(rec.ring_dir, f"seg_9000_{idx + 3:06d}.ts", clock[0])
+        await orig_sleep(0.005)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("stasi.camera.recorder._run_ffmpeg", fake_run_ffmpeg)
+        mp.setattr("stasi.camera.recorder.time.time", lambda: clock[0])
+        mp.setattr("stasi.camera.recorder.asyncio.sleep", fake_sleep)
+        out = await rec.record_manual_or_direct_clip(tmp_path / "manual_15s.mp4", duration_seconds=15)
+
+    assert out.exists()
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    # Must trim output precisely to requested 15.00s and only concat newly arriving segments (3 x 6s = 18s -> trimmed to 15s)
+    assert "-t" in cmd
+    assert cmd[cmd.index("-t") + 1] == "15.00"
+    concat_arg = cmd[cmd.index("-i") + 1]
+    assert concat_arg.startswith("concat:")
+    parts = concat_arg[len("concat:") :].split("|")
+    assert len(parts) == 3

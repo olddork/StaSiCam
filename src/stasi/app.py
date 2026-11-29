@@ -15,6 +15,7 @@ from stasi.camera import (
     MotionAlertEvent,
     prune_continuous_recordings,
 )
+from stasi.camera.mediamtx import MediaMTXClient
 from stasi.config import RuntimeStateStore, StaSiConfig
 from stasi.storage import (
     GoogleDriveStorage,
@@ -57,6 +58,12 @@ class StaSiApp:
             mirror_backend=mirror,
         )
 
+        self.mediamtx = MediaMTXClient(
+            api_url=config.app.mediamtx_api_url,
+            rtsp_base=config.app.mediamtx_rtsp_base,
+            upstream_transport=config.app.mediamtx_upstream_transport,
+        )
+
         self.cameras: dict[str, CameraWorker] = {}
         for cam_cfg in config.cameras:
             if not cam_cfg.enabled:
@@ -72,6 +79,7 @@ class StaSiApp:
                 state_store=self.state_store,
                 on_motion_alert=self._on_motion_alert,
                 rtsp_transport=config.app.rtsp_transport,
+                mediamtx=self.mediamtx,
             )
 
         self.bot = StaSiTelegramBot(

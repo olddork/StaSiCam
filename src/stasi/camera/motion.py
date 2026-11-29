@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import logging
 import random
 import time
@@ -11,6 +12,7 @@ from typing import Awaitable, Callable, Optional
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
+from stasi.camera.mediamtx import MediaMTXClient
 from stasi.camera.recorder import RTSP_SOCKET_TIMEOUT_US, build_rtsp_input_args, stop_ffmpeg_process
 from stasi.config import MotionConfig, Sensitivity
 
@@ -131,6 +133,12 @@ class MotionStreamRunner:
         on_motion: Callable[[MotionResult], Awaitable[None]],
         on_status_change: Optional[Callable[[bool], None]] = None,
         rtsp_transport: str = "udp",
+        on_error: Optional[Callable[[str], None]] = None,
+        mediamtx: Optional[MediaMTXClient] = None,
+        raw_main_rtsp: str = "",
+        raw_sub_rtsp: str = "",
+        on_upstream_drop: Optional[Callable[[str], None]] = None,
+        is_main_on_demand_fn: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.cam_id = cam_id
         self.rtsp_url = rtsp_url
@@ -139,6 +147,12 @@ class MotionStreamRunner:
         self.rtsp_transport = (rtsp_transport or "udp").strip().lower()
         self.on_motion = on_motion
         self.on_status_change = on_status_change
+        self.on_error = on_error
+        self.mediamtx = mediamtx
+        self.raw_main_rtsp = raw_main_rtsp
+        self.raw_sub_rtsp = raw_sub_rtsp
+        self.on_upstream_drop = on_upstream_drop
+        self.is_main_on_demand_fn = is_main_on_demand_fn
 
         self.detector = FrameMotionDetector(
             width=motion_cfg.width,
@@ -154,6 +168,15 @@ class MotionStreamRunner:
         self.last_frame_ts: float = 0.0
         self.last_error: str = ""
         self._suppress_until_ts: float = 0.0
+        self._refresh_timestamps: deque[float] = deque()
+        self._last_refresh_warn_ts: float = 0.0
+
+    def session_refreshes_last_hour(self, now: Optional[float] = None) -> int:
+        now_ts = time.time() if now is None else now
+        cutoff = now_ts - 3600.0
+        while self._refresh_timestamps and self._refresh_timestamps[0] < cutoff:
+            self._refresh_timestamps.popleft()
+        return len(self._refresh_timestamps)
 
     def wake_reconnect(self) -> None:
         """Immediately wakes the substream reconnect sleep (e.g. after an on-demand snapshot succeeds)."""
@@ -164,8 +187,8 @@ class MotionStreamRunner:
 
     async def set_rtsp_transport(self, transport: str) -> None:
         mode = transport.strip().lower()
-        if mode not in ("udp", "tcp"):
-            raise ValueError(f"Unsupported RTSP transport: {transport!r} (expected 'udp' or 'tcp')")
+        if mode not in ("udp", "tcp", "proxy"):
+            raise ValueError(f"Unsupported RTSP transport: {transport!r} (expected 'udp', 'tcp', or 'proxy')")
         if mode == self.rtsp_transport:
             return
         logger.info("[%s] Switching motion RTSP transport: %s -> %s", self.cam_id, self.rtsp_transport, mode)
@@ -173,6 +196,18 @@ class MotionStreamRunner:
         self.rtsp_transport = mode
         if was_running:
             await self.stop()
+            self.start()
+
+    async def reconfigure_endpoint(self, rtsp_url: str, transport: str) -> None:
+        mode = transport.strip().lower()
+        if mode not in ("udp", "tcp", "proxy"):
+            raise ValueError(f"Unsupported RTSP transport: {transport!r}")
+        was_running = self._task is not None and not self._task.done()
+        if was_running:
+            await self.stop()
+        self.rtsp_url = rtsp_url
+        self.rtsp_transport = mode
+        if was_running:
             self.start()
 
     def reset_background(self) -> None:
@@ -211,6 +246,62 @@ class MotionStreamRunner:
         backoff = 2.0
 
         while not self._stop_event.is_set():
+            if self.rtsp_transport == "proxy" and self.mediamtx and self.mediamtx.enabled:
+                waiting_logged = False
+                wait_started = time.monotonic()
+                while not self._stop_event.is_set():
+                    state, _chunk_wait, _rereg = await self.mediamtx.wait_until_path_ready(
+                        self.cam_id,
+                        "sub",
+                        self.raw_main_rtsp or self.rtsp_url,
+                        self.raw_sub_rtsp or self.rtsp_url,
+                        stop_event=self._stop_event,
+                        wake_event=self._wake_event,
+                        max_wait_seconds=12.0,
+                        poll_interval=1.0,
+                        main_on_demand=(
+                            bool(self.is_main_on_demand_fn()) if self.is_main_on_demand_fn else False
+                        ),
+                    )
+                    total_wait = time.monotonic() - wait_started
+                    if state in ("ready", "unreachable", "stopped"):
+                        if state == "ready" and (waiting_logged or total_wait >= 1.5):
+                            backoff = 2.0
+                            logger.info(
+                                "[%s] MediaMTX substream ready after %.1fs upstream wait",
+                                self.cam_id,
+                                total_wait,
+                            )
+                            if not waiting_logged and self.on_upstream_drop:
+                                try:
+                                    self.on_upstream_drop(
+                                        f"Camera upstream stream dropped briefly (MediaMTX recovered in {total_wait:.1f}s)"
+                                    )
+                                except Exception:
+                                    pass
+                        break
+
+                    # Upstream camera is still unreachable/reconnecting inside MediaMTX
+                    if (time.time() - self.last_frame_ts) > 12.0:
+                        self._set_online(False)
+                    drop_msg = f"MediaMTX upstream {self.cam_id}_sub waiting for camera stream"
+                    self.last_error = drop_msg
+                    if not waiting_logged:
+                        waiting_logged = True
+                        logger.warning(
+                            "[%s] MediaMTX substream not ready (camera/Wi-Fi drop); waiting for upstream recovery",
+                            self.cam_id,
+                        )
+                        if self.on_upstream_drop:
+                            try:
+                                self.on_upstream_drop(
+                                    "Camera upstream stream lost in MediaMTX (UDP timeout / Wi-Fi drop)"
+                                )
+                            except Exception:
+                                pass
+                if self._stop_event.is_set():
+                    break
+
             cmd = [
                 self.ffmpeg_bin,
                 "-nostdin",
@@ -218,6 +309,12 @@ class MotionStreamRunner:
                 "-loglevel",
                 "error",
                 *build_rtsp_input_args(self.rtsp_transport, RTSP_SOCKET_TIMEOUT_US),
+                "-fflags",
+                "+discardcorrupt",
+                "-analyzeduration",
+                "12000000",
+                "-probesize",
+                "5000000",
                 "-i",
                 self.rtsp_url,
                 "-an",
@@ -239,6 +336,7 @@ class MotionStreamRunner:
             )
             self.detector.reset()
             got_frames = False
+            eof_reached = False
             started_ts = time.time()
             err_txt = ""
             try:
@@ -259,7 +357,10 @@ class MotionStreamRunner:
                             self._proc.stdout.readexactly(frame_size),
                             timeout=read_timeout,
                         )
-                    except (asyncio.IncompleteReadError, asyncio.TimeoutError):
+                    except asyncio.IncompleteReadError:
+                        eof_reached = True
+                        break
+                    except asyncio.TimeoutError:
                         break
 
                     got_frames = True
@@ -289,6 +390,13 @@ class MotionStreamRunner:
                 if self._stop_event.is_set() or (time.time() - self.last_frame_ts) > 12.0:
                     self._set_online(False)
                 if self._proc:
+                    # When stdout hit EOF, ffmpeg is already exiting; let asyncio's PidfdChildWatcher
+                    # reap it naturally first so Popen.send_signal() doesn't steal waitpid (returncode 255).
+                    if eof_reached and self._proc.returncode is None and not self._stop_event.is_set():
+                        try:
+                            await asyncio.wait_for(self._proc.wait(), timeout=1.5)
+                        except Exception:
+                            pass
                     if self._proc.returncode is None:
                         await stop_ffmpeg_process(self._proc, timeout=2.5)
                     else:
@@ -308,17 +416,35 @@ class MotionStreamRunner:
                 self._proc = None
 
             if not self._stop_event.is_set():
-                ran_for = time.time() - started_ts
+                now_end = time.time()
+                ran_for = now_end - started_ts
                 if got_frames and ran_for >= 45.0:
                     delay = 3.0
-                    logger.debug("[%s] Substream session refreshed; reconnecting in %.1fs", self.cam_id, delay)
+                    self._refresh_timestamps.append(now_end)
+                    refreshes_1h = self.session_refreshes_last_hour(now=now_end)
+                    logger.info(
+                        "[%s] Substream session refreshed after %.1fs (transport=%s, %d in last 1h); reconnecting in %.1fs",
+                        self.cam_id,
+                        ran_for,
+                        self.rtsp_transport,
+                        refreshes_1h,
+                        delay,
+                    )
+                    if refreshes_1h >= 5 and (now_end - self._last_refresh_warn_ts) >= 900.0:
+                        self._last_refresh_warn_ts = now_end
+                        logger.warning(
+                            "[%s] %d substream session refreshes in the last hour (transport=%s) — periodic reconnects cause ~3s detection blind spots",
+                            self.cam_id,
+                            refreshes_1h,
+                            self.rtsp_transport,
+                        )
                 else:
                     if ran_for < 10.0 and "Invalid data" in err_txt:
                         backoff = max(backoff, 20.0)
                     else:
                         backoff = max(backoff, 8.0)
                     delay = max(6.0, backoff * random.uniform(0.9, 1.15))
-                    if (time.time() - self.last_frame_ts) > 12.0:
+                    if (now_end - self.last_frame_ts) > 12.0:
                         self._set_online(False)
                     suffix = f" ({err_txt})" if err_txt else ""
                     logger.warning(
@@ -327,6 +453,11 @@ class MotionStreamRunner:
                         delay,
                         suffix,
                     )
+                    if self.on_error:
+                        try:
+                            self.on_error(err_txt or f"Substream disconnected after {ran_for:.1f}s")
+                        except Exception:
+                            pass
                     backoff = min(75.0, backoff * 1.6)
                 self._wake_event.clear()
                 stop_wait = asyncio.create_task(self._stop_event.wait())

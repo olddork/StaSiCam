@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import datetime
 import logging
 import math
@@ -15,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
+from stasi.camera.mediamtx import MediaMTXClient
 from stasi.config import CameraConfig, RecordingMode, RecordingSettings
 
 logger = logging.getLogger(__name__)
@@ -29,12 +31,17 @@ MAX_RING_STALE_SECONDS = 20.0
 UDP_BUFFER_SIZE = "2097152"
 UDP_REORDER_QUEUE_SIZE = "1024"
 UDP_MAX_DELAY_US = "500000"
+# Cap on-demand TCP main-stream clips below camera's 60.0s hardcoded TCP liveness reset (52s + 1s connect + 2s close = 55s < 60s)
+PROXY_ON_DEMAND_TCP_MAX_CLIP_SECONDS = 52
+# Repairs budget IPC firmware that transmits every 640-byte 16 kHz G.711 A-law packet twice back-to-back
+# AND restores true 16 kHz after MediaMTX's RFC 3551 rewrite (static PT 8 -> PCMA/8000)
+AUDIO_DEDUP_PCMA_16K_FILTER = "aselect='not(mod(n,2))',asetrate=16000,asetpts=N/SR/TB"
 
 
 def build_rtsp_input_args(transport: str = "udp", timeout_us: str = RTSP_SOCKET_TIMEOUT_US) -> list[str]:
-    """Builds ffmpeg RTSP input flags tuned for the chosen transport ('udp' or 'tcp')."""
+    """Builds ffmpeg RTSP input flags tuned for the chosen transport ('udp', 'tcp', or 'proxy')."""
     mode = (transport or "udp").strip().lower()
-    if mode == "tcp":
+    if mode in ("tcp", "proxy"):
         return [
             "-rtsp_transport",
             "tcp",
@@ -128,7 +135,7 @@ def _is_valid_mp4(path: Path) -> bool:
 
 
 def _is_rtsp_server_rejection(err: str) -> bool:
-    """True when the camera's RTSP server (:554) rejected or timed out the connection itself."""
+    """True when the camera's RTSP server (:554) or upstream proxy confirmed the camera is unavailable."""
     low = err.lower()
     return any(
         needle in low
@@ -139,8 +146,49 @@ def _is_rtsp_server_rejection(err: str) -> bool:
             "connection reset",
             "server returned 5",
             "timed out after",
+            "upstream stream not available",
         )
     )
+
+
+def _is_benign_decode_stderr(err: str) -> bool:
+    """True if stderr only contains non-fatal RTP/H.264 packet-loss decode warnings from an otherwise live session."""
+    lines = [ln.strip().lower() for ln in (err or "").splitlines() if ln.strip()]
+    if not lines:
+        return True
+    fatal_markers = (
+        "error opening",
+        "404 not found",
+        "400 bad request",
+        "connection ",
+        "timed out",
+        "invalid argument",
+        "invalid data found",
+        "permission denied",
+        "no space left",
+        "method describe failed",
+        "method setup failed",
+    )
+    benign_markers = (
+        "error while decoding mb",
+        "bytestream",
+        "concealing",
+        "corrupt decoded frame",
+        "cabac decode",
+        "missing picture",
+        "non-existing pps",
+        "non-existing sps",
+        "rtp: missed",
+        "max delay reached",
+        "co located pocs unavailable",
+        "reference picture missing",
+    )
+    for ln in lines:
+        if any(bad in ln for bad in fatal_markers):
+            return False
+        if not any(ok in ln for ok in benign_markers):
+            return False
+    return True
 
 
 async def _run_ffmpeg(cmd: list[str], timeout: float) -> tuple[int, str]:
@@ -176,11 +224,21 @@ class CameraRecorder:
         ram_dir: Path,
         continuous_dir: Path,
         rtsp_transport: str = "udp",
+        on_error: Optional[Callable[[str], None]] = None,
+        main_rtsp: Optional[str] = None,
+        sub_rtsp: Optional[str] = None,
+        mediamtx: Optional[MediaMTXClient] = None,
+        on_upstream_drop: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.cam = cam
         self.settings = rec_settings
         self.ffmpeg_bin = ffmpeg_bin
         self.rtsp_transport = (cam.rtsp_transport or rtsp_transport or "udp").strip().lower()
+        self.main_rtsp: str = main_rtsp or cam.main_rtsp
+        self.sub_rtsp: str = sub_rtsp or cam.sub_rtsp
+        self.on_error = on_error
+        self.mediamtx = mediamtx
+        self.on_upstream_drop = on_upstream_drop
         self.ring_dir = ram_dir / cam.id
         self.continuous_dir = continuous_dir / cam.id
 
@@ -193,6 +251,47 @@ class CameraRecorder:
         self._last_continuous_flush_ts: float = 0.0
         self._last_direct_rtsp_close_ts: float = 0.0
         self.last_error: str = ""
+        self.last_clip_truncated: bool = False
+        self._bg_refresh_timestamps: deque[float] = deque()
+        self._last_bg_refresh_warn_ts: float = 0.0
+
+    def _notify_error(self, detail: str) -> None:
+        if self.on_error:
+            try:
+                self.on_error(detail)
+            except Exception:
+                pass
+
+    async def _wait_proxy_ready_for_capture(self, target: str = "main", max_wait: float = 6.0) -> None:
+        if self.rtsp_transport != "proxy" or not self.mediamtx or not self.mediamtx.enabled:
+            return
+        distinct_sub = bool(self.cam.sub_rtsp and self.cam.sub_rtsp != self.cam.main_rtsp)
+        main_on_demand = (self._mode == RecordingMode.POST_ONLY) and distinct_sub
+        if target == "main" and main_on_demand:
+            # On-demand TCP main path only opens upstream when ffmpeg connects; just ensure config exists
+            await self.mediamtx.ensure_path_configured(
+                self.cam.id,
+                "main",
+                self.cam.main_rtsp,
+                self.cam.sub_rtsp,
+                main_on_demand=True,
+            )
+            return
+
+        state, _waited, _rereg = await self.mediamtx.wait_until_path_ready(
+            self.cam.id,
+            target,
+            self.cam.main_rtsp,
+            self.cam.sub_rtsp,
+            stop_event=None,
+            max_wait_seconds=max_wait,
+            poll_interval=0.4,
+            main_on_demand=main_on_demand,
+        )
+        if state == "not_ready":
+            raise RuntimeError(
+                f"MediaMTX upstream stream not available for {self.cam.id}_{target} (camera offline or reconnecting)"
+            )
 
     @property
     def mode(self) -> RecordingMode:
@@ -227,8 +326,8 @@ class CameraRecorder:
 
     async def set_rtsp_transport(self, transport: str) -> None:
         mode = transport.strip().lower()
-        if mode not in ("udp", "tcp"):
-            raise ValueError(f"Unsupported RTSP transport: {transport!r} (expected 'udp' or 'tcp')")
+        if mode not in ("udp", "tcp", "proxy"):
+            raise ValueError(f"Unsupported RTSP transport: {transport!r} (expected 'udp', 'tcp', or 'proxy')")
         if mode == self.rtsp_transport:
             return
         logger.info("[%s] Switching recorder RTSP transport: %s -> %s", self.cam.id, self.rtsp_transport, mode)
@@ -236,6 +335,20 @@ class CameraRecorder:
         if self._mode in (RecordingMode.PRE_POST, RecordingMode.CONTINUOUS) and (
             self._bg_task is not None and not self._bg_task.done()
         ):
+            await self.start(self._mode)
+
+    async def reconfigure_endpoint(self, main_rtsp: str, sub_rtsp: str, transport: str) -> None:
+        mode = transport.strip().lower()
+        if mode not in ("udp", "tcp", "proxy"):
+            raise ValueError(f"Unsupported RTSP transport: {transport!r}")
+        was_running = self._mode in (RecordingMode.PRE_POST, RecordingMode.CONTINUOUS) and (
+            self._bg_task is not None and not self._bg_task.done()
+        )
+        await self.stop()
+        self.main_rtsp = main_rtsp
+        self.sub_rtsp = sub_rtsp
+        self.rtsp_transport = mode
+        if was_running:
             await self.start(self._mode)
 
     async def stop(self) -> None:
@@ -364,6 +477,56 @@ class CameraRecorder:
         backoff = 2.0
 
         while not self._stop_bg.is_set():
+            if self.rtsp_transport == "proxy" and self.mediamtx and self.mediamtx.enabled:
+                waiting_logged = False
+                wait_started = time.monotonic()
+                while not self._stop_bg.is_set():
+                    state, _chunk_wait, _rereg = await self.mediamtx.wait_until_path_ready(
+                        self.cam.id,
+                        "main",
+                        self.cam.main_rtsp,
+                        self.cam.sub_rtsp,
+                        stop_event=self._stop_bg,
+                        max_wait_seconds=12.0,
+                        poll_interval=1.0,
+                    )
+                    total_wait = time.monotonic() - wait_started
+                    if state in ("ready", "unreachable", "stopped"):
+                        if state == "ready" and waiting_logged:
+                            backoff = 2.0
+                            logger.info(
+                                "[%s] MediaMTX main stream ready after %.1fs upstream wait",
+                                self.cam.id,
+                                total_wait,
+                            )
+                        elif state == "ready" and total_wait >= 1.5:
+                            backoff = 2.0
+                            logger.debug(
+                                "[%s] MediaMTX main stream reconnected after %.1fs wait",
+                                self.cam.id,
+                                total_wait,
+                            )
+                        break
+
+                    drop_msg = f"MediaMTX upstream {self.cam.id}_main waiting for camera stream"
+                    self.last_error = drop_msg
+                    if not waiting_logged:
+                        waiting_logged = True
+                        logger.warning(
+                            "[%s] MediaMTX main stream not ready (camera/Wi-Fi drop); waiting for upstream recovery",
+                            self.cam.id,
+                        )
+                        if self.on_upstream_drop:
+                            try:
+                                self.on_upstream_drop(
+                                    "Camera upstream stream lost in MediaMTX (UDP timeout / Wi-Fi drop)"
+                                )
+                            except Exception:
+                                pass
+                    self._prune_ring_segments(mode)
+                if self._stop_bg.is_set():
+                    break
+
             run_tag = int(time.time() * 1000)
             cmd = self._build_ring_cmd(run_tag)
             started_at = time.time()
@@ -389,12 +552,16 @@ class CameraRecorder:
                     last_act = max(started_at, self._latest_ring_activity_ts())
                     if (now_ts - last_act) > STALL_TIMEOUT_SECONDS:
                         stalled = True
+                        stall_msg = f"{mode.value} stream stalled for >{STALL_TIMEOUT_SECONDS:.0f}s (transport={self.rtsp_transport})"
+                        self.last_error = stall_msg
                         logger.warning(
-                            "[%s] %s stream stalled for >%.0fs; restarting ffmpeg",
+                            "[%s] %s stream stalled for >%.0fs (transport=%s); restarting ffmpeg",
                             self.cam.id,
                             mode.value,
                             STALL_TIMEOUT_SECONDS,
+                            self.rtsp_transport,
                         )
+                        self._notify_error(stall_msg)
                         await self._terminate_proc(self._bg_proc)
                         break
 
@@ -409,31 +576,68 @@ class CameraRecorder:
                     except Exception:
                         pass
 
-                ran_for = time.time() - started_at
+                now_end = time.time()
+                ran_for = now_end - started_at
                 if ran_for > 30.0 and not stalled:
                     backoff = 2.0
                     self.last_error = ""
 
                 if not self._stop_bg.is_set() and not stalled:
                     err_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
-                    if err_txt:
+                    benign_err = _is_benign_decode_stderr(err_txt)
+                    if err_txt and not (rc_val := self._bg_proc.returncode) == 0:
                         self.last_error = err_txt[-240:]
-                    logger.warning(
-                        "[%s] %s recorder exited (rc=%s, ran=%.1fs): %s",
-                        self.cam.id,
-                        mode.value,
-                        self._bg_proc.returncode,
-                        ran_for,
-                        err_txt[-240:],
-                    )
+                    else:
+                        rc_val = self._bg_proc.returncode
+                        if err_txt and not benign_err:
+                            self.last_error = err_txt[-240:]
+                    if rc_val == 0 and ran_for >= 45.0 and benign_err:
+                        self._bg_refresh_timestamps.append(now_end)
+                        cutoff_1h = now_end - 3600.0
+                        while self._bg_refresh_timestamps and self._bg_refresh_timestamps[0] < cutoff_1h:
+                            self._bg_refresh_timestamps.popleft()
+                        refreshes_1h = len(self._bg_refresh_timestamps)
+                        decode_note = " (had minor RTP/H.264 packet-loss glitch)" if err_txt else ""
+                        logger.info(
+                            "[%s] %s recorder session closed by camera after %.1fs (rc=0, transport=%s, %d in last 1h)%s — ~3s+keyframe gap",
+                            self.cam.id,
+                            mode.value,
+                            ran_for,
+                            self.rtsp_transport,
+                            refreshes_1h,
+                            decode_note,
+                        )
+                        if refreshes_1h >= 5 and (now_end - self._last_bg_refresh_warn_ts) >= 900.0:
+                            self._last_bg_refresh_warn_ts = now_end
+                            logger.warning(
+                                "[%s] %d %s recorder reconnects in the last hour (transport=%s) — losing ~3-5s per reconnect",
+                                self.cam.id,
+                                refreshes_1h,
+                                mode.value,
+                                self.rtsp_transport,
+                            )
+                    else:
+                        logger.warning(
+                            "[%s] %s recorder exited (rc=%s, ran=%.1fs, transport=%s): %s",
+                            self.cam.id,
+                            mode.value,
+                            rc_val,
+                            ran_for,
+                            self.rtsp_transport,
+                            err_txt[-240:],
+                        )
+                        self._notify_error(
+                            err_txt[-240:] or f"{mode.value} recorder exited (rc={rc_val}, ran={ran_for:.1f}s)"
+                        )
                     # Back off more gently if the camera's RTSP server is rejecting connections
-                    if ran_for < 10.0 and ("Invalid data" in err_txt or self._bg_proc.returncode == 183):
+                    if ran_for < 10.0 and ("Invalid data" in err_txt or rc_val == 183):
                         backoff = max(backoff, 10.0)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.last_error = str(exc)
                 logger.warning("[%s] Background recorder error: %s", self.cam.id, exc)
+                self._notify_error(str(exc))
             finally:
                 await self._terminate_proc(self._bg_proc)
                 self._bg_proc = None
@@ -445,6 +649,24 @@ class CameraRecorder:
                 except asyncio.TimeoutError:
                     pass
                 backoff = min(60.0, backoff * 1.6)
+
+    def _build_audio_output_args(self) -> list[str]:
+        """Builds ffmpeg audio mapping/encoding/filter args according to camera/global audio_fix."""
+        mode = (self.cam.audio_fix or self.settings.audio_fix or "dedup_pcma_16k").strip().lower()
+        if mode == "mute":
+            return ["-an"]
+        if mode == "none":
+            return ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "64k"]
+        return [
+            "-map",
+            "0:a:0?",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-af",
+            AUDIO_DEDUP_PCMA_16K_FILTER,
+        ]
 
     def _build_ring_cmd(self, run_tag: int) -> list[str]:
         self.ring_dir.mkdir(parents=True, exist_ok=True)
@@ -462,17 +684,12 @@ class CameraRecorder:
             "-fflags",
             "+genpts+discardcorrupt",
             "-i",
-            self.cam.main_rtsp,
+            self.main_rtsp,
             "-map",
             "0:v:0",
-            "-map",
-            "0:a:0?",
             "-c:v",
             "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "64k",
+            *self._build_audio_output_args(),
             "-f",
             "hls",
             "-hls_time",
@@ -486,11 +703,21 @@ class CameraRecorder:
             playlist_path,
         ]
 
-    async def _concat_ts_files(self, ts_files: list[Path], output_path: Path) -> bool:
+    async def _concat_ts_files(
+        self,
+        ts_files: list[Path],
+        output_path: Path,
+        max_duration_seconds: Optional[float] = None,
+    ) -> bool:
         if not ts_files:
             return False
         output_path.parent.mkdir(parents=True, exist_ok=True)
         concat_spec = "concat:" + "|".join(str(p) for p in ts_files)
+        trim_args = (
+            ["-t", f"{max_duration_seconds:.2f}"]
+            if max_duration_seconds is not None and max_duration_seconds > 0
+            else []
+        )
         cmd = [
             self.ffmpeg_bin,
             "-nostdin",
@@ -501,6 +728,7 @@ class CameraRecorder:
             "+genpts",
             "-i",
             concat_spec,
+            *trim_args,
             "-map",
             "0:v:0",
             "-map",
@@ -576,12 +804,17 @@ class CameraRecorder:
             if snap is not None:
                 return snap
 
-        urls = [self.cam.main_rtsp]
-        if self.cam.sub_rtsp != self.cam.main_rtsp:
-            urls.append(self.cam.sub_rtsp)
+        urls = [self.main_rtsp]
+        if self.sub_rtsp != self.main_rtsp:
+            urls.append(self.sub_rtsp)
 
         last_err = ""
-        for url in urls:
+        for idx, url in enumerate(urls):
+            try:
+                await self._wait_proxy_ready_for_capture("main" if idx == 0 else "sub", max_wait=6.0)
+            except RuntimeError as exc:
+                last_err = str(exc)
+                break
             cmd = [
                 self.ffmpeg_bin,
                 "-nostdin",
@@ -635,11 +868,14 @@ class CameraRecorder:
             max_dur = max(tail_dur, raw_max)
         else:
             max_dur = tail_dur
+        if self.rtsp_transport == "proxy":
+            max_dur = min(max_dur, PROXY_ON_DEMAND_TCP_MAX_CLIP_SECONDS)
 
-        if self._last_direct_rtsp_close_ts > 0.0:
+        if self.rtsp_transport != "proxy" and self._last_direct_rtsp_close_ts > 0.0:
             since_close = time.monotonic() - self._last_direct_rtsp_close_ts
             if 0.0 <= since_close < 1.5:
                 await asyncio.sleep(1.5 - since_close)
+        await self._wait_proxy_ready_for_capture("main", max_wait=6.0)
 
         snap_path.parent.mkdir(parents=True, exist_ok=True)
         clip_path.parent.mkdir(parents=True, exist_ok=True)
@@ -656,10 +892,12 @@ class CameraRecorder:
             "-loglevel",
             "error",
             *build_rtsp_input_args(self.rtsp_transport, RTSP_SOCKET_TIMEOUT_US),
+            "-use_wallclock_as_timestamps",
+            "1",
             "-fflags",
             "+genpts+discardcorrupt",
             "-i",
-            self.cam.main_rtsp,
+            self.main_rtsp,
             "-map",
             "0:v:0",
             "-frames:v",
@@ -674,14 +912,11 @@ class CameraRecorder:
             str(max_dur),
             "-map",
             "0:v:0",
-            "-map",
-            "0:a:0?",
             "-c:v",
             "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "64k",
+            "-video_track_timescale",
+            "90000",
+            *self._build_audio_output_args(),
             "-movflags",
             "+faststart",
             "-y",
@@ -738,6 +973,7 @@ class CameraRecorder:
             raise RuntimeError(f"[{self.cam.id}] Snapshot failed: {err_txt or f'rc={proc.returncode}'}")
 
         clip_start_ts = time.time()
+        self.last_clip_truncated = False
 
         async def _finish_clip() -> Path:
             stopped_dynamically = False
@@ -798,12 +1034,27 @@ class CameraRecorder:
             ) or (stopped_dynamically and rc in (0, 255, -2) and _is_valid_mp4(clip_path))
             if clip_ok:
                 elapsed = max(0.0, time.time() - clip_start_ts)
-                logger.info(
-                    "[%s] Motion clip finalized (%.1fs, post_only -> %s)",
-                    self.cam.id,
-                    elapsed,
-                    clip_path.name,
-                )
+                expected_min = min(float(tail_dur), float(max_dur)) * 0.8
+                if last_motion_ts_fn is not None and not stopped_dynamically and elapsed < expected_min:
+                    if not _is_valid_mp4(clip_path):
+                        raise RuntimeError(
+                            f"[{self.cam.id}] Direct clip recording failed: premature stream EOF after {elapsed:.1f}s"
+                        )
+                    self.last_clip_truncated = True
+                    trunc_msg = (
+                        f"Motion clip cut short by camera stream EOF after {elapsed:.1f}s "
+                        f"(expected >={tail_dur}s, transport={self.rtsp_transport})"
+                    )
+                    self.last_error = trunc_msg
+                    logger.warning("[%s] %s -> %s", self.cam.id, trunc_msg, clip_path.name)
+                    self._notify_error(trunc_msg)
+                else:
+                    logger.info(
+                        "[%s] Motion clip finalized (%.1fs, post_only -> %s)",
+                        self.cam.id,
+                        elapsed,
+                        clip_path.name,
+                    )
                 return clip_path
             raise RuntimeError(f"[{self.cam.id}] Direct clip recording failed: {err or f'rc={rc}'}")
 
@@ -819,13 +1070,13 @@ class CameraRecorder:
         """Record an HD MP4 clip directly via -c:v copy (zero video re-encoding)."""
         output_path.parent.mkdir(parents=True, exist_ok=True)
         # If a direct RTSP session (e.g. cold-ring snapshot) just closed <1.5s ago, let LIVE555 finish freeing Slot 2
-        if self._last_direct_rtsp_close_ts > 0.0:
+        if self.rtsp_transport != "proxy" and self._last_direct_rtsp_close_ts > 0.0:
             since_close = time.monotonic() - self._last_direct_rtsp_close_ts
             if 0.0 <= since_close < 1.5:
                 await asyncio.sleep(1.5 - since_close)
-        urls = [self.cam.main_rtsp]
-        if self.cam.sub_rtsp != self.cam.main_rtsp:
-            urls.append(self.cam.sub_rtsp)
+        urls = [self.main_rtsp]
+        if self.sub_rtsp != self.main_rtsp:
+            urls.append(self.sub_rtsp)
 
         use_dynamic_stop = last_motion_ts_fn is not None
         max_dur = (
@@ -833,9 +1084,16 @@ class CameraRecorder:
             if (use_dynamic_stop or max_duration_seconds is not None)
             else duration_seconds
         )
+        if self.rtsp_transport == "proxy" and self._mode == RecordingMode.POST_ONLY:
+            max_dur = min(max_dur, PROXY_ON_DEMAND_TCP_MAX_CLIP_SECONDS)
 
         last_err = ""
-        for url in urls:
+        for idx, url in enumerate(urls):
+            try:
+                await self._wait_proxy_ready_for_capture("main" if idx == 0 else "sub", max_wait=6.0)
+            except RuntimeError as exc:
+                last_err = str(exc)
+                break
             cmd = [
                 self.ffmpeg_bin,
                 "-nostdin",
@@ -843,6 +1101,8 @@ class CameraRecorder:
                 "-loglevel",
                 "error",
                 *build_rtsp_input_args(self.rtsp_transport, RTSP_SOCKET_TIMEOUT_US),
+                "-use_wallclock_as_timestamps",
+                "1",
                 "-fflags",
                 "+genpts+discardcorrupt",
                 "-i",
@@ -851,14 +1111,11 @@ class CameraRecorder:
                 str(max_dur),
                 "-map",
                 "0:v:0",
-                "-map",
-                "0:a:0?",
                 "-c:v",
                 "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "64k",
+                "-video_track_timescale",
+                "90000",
+                *self._build_audio_output_args(),
                 "-movflags",
                 "+faststart",
                 "-y",
@@ -931,8 +1188,9 @@ class CameraRecorder:
         if self._mode in (RecordingMode.PRE_POST, RecordingMode.CONTINUOUS):
             clip = await self._capture_pre_post_clip(
                 output_path,
-                pre_seconds_override=2,
-                post_seconds_override=max(2, duration_seconds - 2),
+                pre_seconds_override=0,
+                post_seconds_override=max(2, duration_seconds),
+                trim_duration_seconds=float(duration_seconds),
             )
             if clip is not None:
                 return clip
@@ -1010,6 +1268,7 @@ class CameraRecorder:
         post_seconds_override: Optional[int] = None,
         max_post_seconds_override: Optional[int] = None,
         last_motion_ts_fn: Optional[Callable[[], float]] = None,
+        trim_duration_seconds: Optional[float] = None,
     ) -> Optional[Path]:
         if not self.ring_dir.exists():
             return None
@@ -1027,16 +1286,43 @@ class CameraRecorder:
             max_post_sec = post_sec
 
         trigger_ts = time.time()
-        pre_segments = self._select_pre_segments(
-            self._sorted_completed_segments(), trigger_ts, pre_seconds=pre_sec
-        )
-        if not pre_segments:
-            return None
+        completed_now = self._sorted_completed_segments()
+        if pre_sec > 0:
+            pre_segments = self._select_pre_segments(
+                completed_now, trigger_ts, pre_seconds=pre_sec
+            )
+            if not pre_segments:
+                return None
+            last_pre_name = pre_segments[-1][1].name
+            clip_origin_ts = trigger_ts
+        else:
+            if not completed_now or (trigger_ts - completed_now[-1][0]) > MAX_RING_STALE_SECONDS:
+                return None
+            pre_segments = []
+            last_pre_mtime, last_pre_path = completed_now[-1]
+            last_pre_name = last_pre_path.name
+            # The currently recording .tmp segment started right after last_pre_mtime (bounded by ~1 GOP)
+            clip_origin_ts = max(trigger_ts - 6.5, min(trigger_ts, last_pre_mtime))
+
+        def _compute_target_end_ts() -> float:
+            if pre_sec <= 0 and last_motion_ts_fn is None:
+                return max(trigger_ts + 1.0, clip_origin_ts + post_sec)
+            latest_motion = (
+                trigger_ts
+                if last_motion_ts_fn is None
+                else max(trigger_ts, last_motion_ts_fn())
+            )
+            return min(
+                trigger_ts + max_post_sec,
+                max(trigger_ts + post_sec, latest_motion + post_sec),
+            )
 
         with tempfile.TemporaryDirectory(prefix=f"stasi_clip_{self.cam.id}_") as tmp:
             tmp_dir = Path(tmp)
             copied_files: list[Path] = []
             seen_names: set[str] = set()
+            if not pre_segments:
+                seen_names.add(last_pre_name)
 
             for _mtime, src in pre_segments:
                 dst = tmp_dir / f"part_{len(copied_files):04d}.ts"
@@ -1047,21 +1333,12 @@ class CameraRecorder:
                 except OSError:
                     continue
 
-            last_pre_name = pre_segments[-1][1].name
             post_copied = 0
             max_copied_mtime = 0.0
             last_seg_arrival_ts = trigger_ts
 
             while True:
-                latest_motion = (
-                    trigger_ts
-                    if last_motion_ts_fn is None
-                    else max(trigger_ts, last_motion_ts_fn())
-                )
-                target_end_ts = min(
-                    trigger_ts + max_post_sec,
-                    max(trigger_ts + post_sec, latest_motion + post_sec),
-                )
+                target_end_ts = _compute_target_end_ts()
                 # Allow up to one full camera GOP (~8.5s) past target_end_ts so the final keyframe closes
                 if time.time() >= (target_end_ts + 8.5):
                     break
@@ -1088,15 +1365,7 @@ class CameraRecorder:
                         continue
 
                 # Re-evaluate target_end_ts in case motion arrived during sleep
-                latest_motion = (
-                    trigger_ts
-                    if last_motion_ts_fn is None
-                    else max(trigger_ts, last_motion_ts_fn())
-                )
-                target_end_ts = min(
-                    trigger_ts + max_post_sec,
-                    max(trigger_ts + post_sec, latest_motion + post_sec),
-                )
+                target_end_ts = _compute_target_end_ts()
                 if max_copied_mtime >= target_end_ts and (
                     last_motion_ts_fn is None or now >= target_end_ts
                 ):
@@ -1112,7 +1381,14 @@ class CameraRecorder:
                 )
                 return None
 
-            if await self._concat_ts_files(copied_files, output_path):
+            concat_ok = (
+                await self._concat_ts_files(
+                    copied_files, output_path, max_duration_seconds=trim_duration_seconds
+                )
+                if trim_duration_seconds is not None
+                else await self._concat_ts_files(copied_files, output_path)
+            )
+            if concat_ok:
                 logger.info(
                     "[%s] Motion clip finalized (%d segments, ring -> %s)",
                     self.cam.id,

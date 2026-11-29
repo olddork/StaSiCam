@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import datetime
 import logging
 import time
@@ -10,9 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
+from stasi.camera.mediamtx import MediaMTXClient
 from stasi.camera.motion import MotionResult, MotionStreamRunner
 from stasi.camera.recorder import CameraRecorder
 from stasi.config import (
+    VALID_RTSP_TRANSPORTS,
     CameraConfig,
     RecordingMode,
     RecordingSettings,
@@ -24,7 +27,7 @@ from stasi.ptz import PTZController, PTZDirection, PTZPreset, create_ptz_control
 
 logger = logging.getLogger(__name__)
 
-RESERVED_SHORT_IDS = {"all", "none", "help", "status", "menu"}
+RESERVED_SHORT_IDS = {"all", "none", "help", "status", "menu", "logs", "live", "file", "err", "errors"}
 
 
 @dataclass
@@ -52,18 +55,20 @@ class CameraWorker:
         state_store: RuntimeStateStore,
         on_motion_alert: Callable[[MotionAlertEvent], Awaitable[None]],
         rtsp_transport: str = "udp",
+        mediamtx: Optional[MediaMTXClient] = None,
     ) -> None:
         self.cfg = cam_cfg
         self.rec_settings = rec_settings
         self.spool_dir = spool_dir
         self.state_store = state_store
         self.on_motion_alert = on_motion_alert
+        self.mediamtx = mediamtx
         self.rtsp_transport = (cam_cfg.rtsp_transport or rtsp_transport or "udp").strip().lower()
 
         # Apply persisted runtime overrides on top of cameras.yaml defaults
         saved = state_store.get_camera_state(cam_cfg.id)
         saved_transport = str(saved.get("rtsp_transport") or "").strip().lower()
-        if saved_transport in ("udp", "tcp"):
+        if saved_transport in VALID_RTSP_TRANSPORTS:
             self.rtsp_transport = saved_transport
         self.armed: bool = bool(saved.get("armed", cam_cfg.armed))
         raw_short = saved.get("short_id") or cam_cfg.short_id or cam_cfg.id
@@ -81,6 +86,10 @@ class CameraWorker:
 
         saved_mute = float(saved.get("muted_until_ts", 0.0) or 0.0)
 
+        self._error_events: deque[tuple[float, str]] = deque(maxlen=200)
+        self._last_upstream_drop_ts: float = 0.0
+        self._upstream_drop_active: bool = False
+
         self.ptz: PTZController = create_ptz_controller(cam_cfg.ptz)
         self.recorder = CameraRecorder(
             cam=cam_cfg,
@@ -89,6 +98,9 @@ class CameraWorker:
             ram_dir=ram_dir,
             continuous_dir=continuous_dir,
             rtsp_transport=self.rtsp_transport,
+            on_error=self.record_rtsp_error,
+            mediamtx=self.mediamtx,
+            on_upstream_drop=self.record_proxy_upstream_drop,
         )
         self._initial_mode = initial_mode
 
@@ -100,6 +112,12 @@ class CameraWorker:
             on_motion=self._handle_motion_frame,
             on_status_change=self._on_stream_status,
             rtsp_transport=self.rtsp_transport,
+            on_error=self.record_rtsp_error,
+            mediamtx=self.mediamtx,
+            raw_main_rtsp=cam_cfg.main_rtsp,
+            raw_sub_rtsp=cam_cfg.sub_rtsp,
+            on_upstream_drop=self.record_proxy_upstream_drop,
+            is_main_on_demand_fn=lambda: self.recording_mode == RecordingMode.POST_ONLY,
         )
 
         self._last_alert_ts: float = 0.0
@@ -159,6 +177,38 @@ class CameraWorker:
         return max(0, int(self._muted_until_ts - time.time()))
 
     async def start(self) -> None:
+        if self.rtsp_transport == "proxy":
+            if self.mediamtx and self.mediamtx.enabled:
+                try:
+                    p_main, p_sub = await self.mediamtx.ensure_camera_paths(
+                        self.id,
+                        self.cfg.main_rtsp,
+                        self.cfg.sub_rtsp,
+                        main_on_demand=(self._initial_mode == RecordingMode.POST_ONLY),
+                    )
+                    self.recorder.main_rtsp = p_main
+                    self.recorder.sub_rtsp = p_sub
+                    self.motion_runner.rtsp_url = p_sub
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] MediaMTX proxy unavailable (%s); falling back to direct UDP",
+                        self.id,
+                        exc,
+                    )
+                    self.rtsp_transport = "udp"
+                    self.recorder.main_rtsp = self.cfg.main_rtsp
+                    self.recorder.sub_rtsp = self.cfg.sub_rtsp
+                    self.recorder.rtsp_transport = "udp"
+                    self.motion_runner.rtsp_url = self.cfg.sub_rtsp
+                    self.motion_runner.rtsp_transport = "udp"
+            else:
+                self.rtsp_transport = "udp"
+                self.recorder.rtsp_transport = "udp"
+                self.motion_runner.rtsp_transport = "udp"
+        elif self.mediamtx and self.mediamtx.enabled:
+            # Ensure MediaMTX is not holding slots on a camera configured for direct UDP/TCP
+            await self.mediamtx.remove_camera_paths(self.id)
+
         await self.recorder.start(self._initial_mode)
         if self.cfg.motion.enabled:
             self.motion_runner.start()
@@ -211,17 +261,99 @@ class CameraWorker:
         logger.info("[%s] Unmuted alerts", self.id)
 
     async def set_recording_mode(self, mode: RecordingMode) -> None:
-        await self.recorder.set_mode(mode)
+        if self.rtsp_transport == "proxy" and self.mediamtx and self.mediamtx.enabled:
+            if mode == RecordingMode.POST_ONLY:
+                # Stop continuous/pre_post reader first, then switch MediaMTX main path to on-demand TCP
+                await self.recorder.set_mode(mode)
+                try:
+                    await self.mediamtx.ensure_camera_paths(
+                        self.id, self.cfg.main_rtsp, self.cfg.sub_rtsp, main_on_demand=True
+                    )
+                except Exception as exc:
+                    logger.warning("[%s] Failed updating MediaMTX path for post_only: %s", self.id, exc)
+            else:
+                # Switch MediaMTX main path to persistent 24/7 TCP (sub stays 24/7 UDP) before starting ring recorder
+                try:
+                    await self.mediamtx.ensure_camera_paths(
+                        self.id, self.cfg.main_rtsp, self.cfg.sub_rtsp, main_on_demand=False
+                    )
+                except Exception as exc:
+                    logger.warning("[%s] Failed updating MediaMTX path for %s: %s", self.id, mode.value, exc)
+                await self.recorder.set_mode(mode)
+        else:
+            await self.recorder.set_mode(mode)
         self.state_store.update_camera_state(self.id, recording_mode=mode)
 
     async def set_rtsp_transport(self, transport: str) -> str:
         mode = transport.strip().lower()
-        if mode not in ("udp", "tcp"):
-            raise ValueError(f"Unsupported RTSP transport: {transport!r} (expected 'udp' or 'tcp')")
-        self.rtsp_transport = mode
-        self.state_store.update_camera_state(self.id, rtsp_transport=mode)
-        await self.recorder.set_rtsp_transport(mode)
-        await self.motion_runner.set_rtsp_transport(mode)
+        if mode not in VALID_RTSP_TRANSPORTS:
+            raise ValueError(
+                f"Unsupported RTSP transport: {transport!r} (expected one of {VALID_RTSP_TRANSPORTS})"
+            )
+        if mode == self.rtsp_transport:
+            return mode
+
+        prev_mode = self.rtsp_transport
+        prev_main = self.recorder.main_rtsp
+        prev_sub = self.recorder.sub_rtsp
+        motion_was_running = self.motion_runner._task is not None and not self.motion_runner._task.done()
+        rec_mode = self.recorder.mode
+        rec_was_running = rec_mode in (RecordingMode.PRE_POST, RecordingMode.CONTINUOUS) and (
+            self.recorder._bg_task is not None and not self.recorder._bg_task.done()
+        )
+
+        if mode == "proxy":
+            if not self.mediamtx or not self.mediamtx.enabled:
+                raise RuntimeError("MediaMTX proxy is not enabled in config.yaml")
+            # Stop direct streams first so the camera's 2 RTSP slots are free for MediaMTX
+            if motion_was_running:
+                await self.motion_runner.stop()
+            if rec_was_running:
+                await self.recorder.stop()
+            try:
+                p_main, p_sub = await self.mediamtx.ensure_camera_paths(
+                    self.id,
+                    self.cfg.main_rtsp,
+                    self.cfg.sub_rtsp,
+                    main_on_demand=(rec_mode == RecordingMode.POST_ONLY),
+                )
+            except Exception:
+                # Roll back cleanly to previous direct streams
+                await self.recorder.reconfigure_endpoint(prev_main, prev_sub, prev_mode)
+                if rec_was_running:
+                    await self.recorder.start(rec_mode)
+                if motion_was_running:
+                    self.motion_runner.start()
+                raise
+
+            self.rtsp_transport = "proxy"
+            self.state_store.update_camera_state(self.id, rtsp_transport="proxy")
+            await self.recorder.reconfigure_endpoint(p_main, p_sub, "proxy")
+            if rec_was_running:
+                await self.recorder.start(rec_mode)
+            self.motion_runner.rtsp_url = p_sub
+            self.motion_runner.rtsp_transport = "proxy"
+            if motion_was_running:
+                self.motion_runner.start()
+        else:
+            # Switching to Direct UDP or Direct TCP -> take MediaMTX completely out of the picture
+            if motion_was_running:
+                await self.motion_runner.stop()
+            if rec_was_running:
+                await self.recorder.stop()
+            if self.mediamtx and self.mediamtx.enabled:
+                await self.mediamtx.remove_camera_paths(self.id)
+
+            self.rtsp_transport = mode
+            self.state_store.update_camera_state(self.id, rtsp_transport=mode)
+            await self.recorder.reconfigure_endpoint(self.cfg.main_rtsp, self.cfg.sub_rtsp, mode)
+            if rec_was_running:
+                await self.recorder.start(rec_mode)
+            self.motion_runner.rtsp_url = self.cfg.sub_rtsp
+            self.motion_runner.rtsp_transport = mode
+            if motion_was_running:
+                self.motion_runner.start()
+
         logger.info("[%s] RTSP transport set to %s", self.id, mode)
         return mode
 
@@ -291,6 +423,7 @@ class CameraWorker:
     def _on_stream_status(self, online: bool) -> None:
         if online:
             self.offline_since_ts = None
+            self._upstream_drop_active = False
             now_mono = time.monotonic()
             if self.ptz.supported and (now_mono - self._last_clock_sync_ts) >= 60.0:
                 self._last_clock_sync_ts = now_mono
@@ -304,10 +437,46 @@ class CameraWorker:
             self.offline_since_ts = time.time()
         logger.info("[%s] Stream status -> %s", self.id, "ONLINE" if online else "OFFLINE")
 
-    def _record_capture_failure(self) -> None:
+    def record_rtsp_error(self, detail: str, now: Optional[float] = None) -> None:
+        ts = time.time() if now is None else now
+        lines = [ln.strip() for ln in (detail or "").splitlines() if ln.strip()]
+        summary = lines[0] if lines else "RTSP stream error"
+        if len(summary) > 180:
+            summary = summary[:177] + "..."
+        self._error_events.append((ts, summary))
+
+    def record_proxy_upstream_drop(self, detail: str, now: Optional[float] = None) -> None:
+        """
+        Records at most ONE error per actual MediaMTX upstream camera dropout (deduplicating
+        simultaneous main+sub notices and repeated wait cycles while the camera stays offline).
+        """
+        ts = time.time() if now is None else now
+        if self._upstream_drop_active or (
+            self._last_upstream_drop_ts > 0.0 and (ts - self._last_upstream_drop_ts) < 25.0
+        ):
+            return
+        self._last_upstream_drop_ts = ts
+        if not self.online:
+            self._upstream_drop_active = True
+        self.record_rtsp_error(detail, now=ts)
+
+    def recent_error_summary(
+        self, window_seconds: float, now: Optional[float] = None
+    ) -> tuple[int, str, float]:
+        """Returns (count_in_window, latest_detail, latest_ts) for errors within window_seconds."""
+        now_ts = time.time() if now is None else now
+        cutoff = now_ts - max(1.0, window_seconds)
+        recent = [(ts, msg) for ts, msg in self._error_events if ts >= cutoff]
+        if not recent:
+            return 0, "", 0.0
+        return len(recent), recent[-1][1], recent[-1][0]
+
+    def _record_capture_failure(self, detail: str = "") -> None:
         self._consecutive_clip_failures += 1
         backoff_sec = min(300.0, 60.0 * (2 ** (self._consecutive_clip_failures - 1)))
         self._failure_backoff_until_ts = time.time() + backoff_sec
+        if detail:
+            self.record_rtsp_error(detail)
         logger.warning(
             "[%s] Backing off motion capture for %.0fs after RTSP failure (#%d)",
             self.id,
@@ -366,12 +535,13 @@ class CameraWorker:
                     try:
                         clip_res = await finish_clip()
                         if clip_res is not None:
-                            self._record_capture_success()
+                            if not self.recorder.last_clip_truncated:
+                                self._record_capture_success()
                         else:
-                            self._record_capture_failure()
+                            self._record_capture_failure("Post-only clip returned empty result")
                         return clip_res
-                    except Exception:
-                        self._record_capture_failure()
+                    except Exception as exc:
+                        self._record_capture_failure(str(exc))
                         logger.exception("[%s] Failed recording motion clip", self.id)
                         return None
                     finally:
@@ -389,10 +559,10 @@ class CameraWorker:
                         if clip_res is not None:
                             self._record_capture_success()
                         else:
-                            self._record_capture_failure()
+                            self._record_capture_failure("Motion clip returned empty result")
                         return clip_res
-                    except Exception:
-                        self._record_capture_failure()
+                    except Exception as exc:
+                        self._record_capture_failure(str(exc))
                         logger.exception("[%s] Failed recording motion clip", self.id)
                         return None
                     finally:
@@ -412,8 +582,8 @@ class CameraWorker:
                 clip_task=clip_task,
             )
             await self.on_motion_alert(event)
-        except Exception:
-            self._record_capture_failure()
+        except Exception as exc:
+            self._record_capture_failure(str(exc))
             self._last_alert_ts = time.time()
             self._handling_event = False
             logger.exception("[%s] Failed handling motion event", self.id)

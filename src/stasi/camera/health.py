@@ -26,6 +26,9 @@ class CameraHealthEvent:
     offline_seconds: float
     diagnosis: str
     timestamp: datetime.datetime
+    event_type: str = "health"  # "health" (offline/online) or "warning" (repeated RTSP errors)
+    error_count: int = 0
+    window_seconds: float = 0.0
 
 
 def _extract_rtsp_host_port(rtsp_url: str) -> tuple[Optional[str], int]:
@@ -65,14 +68,14 @@ def probe_camera_endpoint(cam: CameraWorker, timeout: float = 3.0) -> str:
     if lan_tcp_ok:
         if "invalid data" in last_err.lower():
             return (
-                f"Camera is reachable on LAN ({host}, port {probe_port} open), but its RTSP server "
+                f"Camera is reachable on LAN ({probe_host}, port {probe_port} open), but its RTSP server "
                 "rejected new sessions — RTSP daemon may be wedged or clearing stale slots "
                 "(power-cycle camera if it does not recover)."
             )
         detail = f" Last stream error: {last_err}" if last_err else ""
-        return f"Camera is reachable on LAN ({host}, port {probe_port} open), but RTSP stream is down.{detail}"
+        return f"Camera is reachable on LAN ({probe_host}, port {probe_port} open), but RTSP stream is down.{detail}"
 
-    return f"Camera {host} is unreachable on the network ({lan_err or 'timed out'} — check power or Wi-Fi)."
+    return f"Camera {probe_host} is unreachable on the network ({lan_err or 'timed out'} — check power or Wi-Fi)."
 
 
 @dataclass
@@ -80,6 +83,7 @@ class _CameraWatchState:
     ever_online: bool = False
     offline_since: Optional[float] = None
     alerted_offline: bool = False
+    last_error_alert_ts: Optional[float] = None
 
 
 class CameraHealthMonitor:
@@ -175,45 +179,81 @@ class CameraHealthMonitor:
                 st.ever_online = True
                 st.offline_since = None
                 st.alerted_offline = False
-                continue
+            else:
+                # Camera is currently offline
+                if st.offline_since is None:
+                    st.offline_since = now
 
-            # Camera is currently offline
-            if st.offline_since is None:
-                st.offline_since = now
+                offline_for = max(0.0, now - st.offline_since)
+                grace = (
+                    self.settings.offline_grace_seconds
+                    if st.ever_online
+                    else self.settings.startup_grace_seconds
+                )
+                if not st.alerted_offline and offline_for >= grace:
+                    try:
+                        diagnosis = await asyncio.to_thread(self._probe_fn, cam)
+                    except Exception as exc:
+                        diagnosis = f"Probe error: {exc}"
+                    ev = CameraHealthEvent(
+                        cam_id=cam.id,
+                        cam_name=cam.name,
+                        short_id=cam.short_id,
+                        online=False,
+                        offline_seconds=offline_for,
+                        diagnosis=diagnosis,
+                        timestamp=datetime.datetime.now(),
+                    )
+                    st.alerted_offline = True
+                    emitted.append(ev)
+                    logger.warning(
+                        "[%s] Camera offline for %.0fs (>= %ds); sending Telegram alert: %s",
+                        cam.id,
+                        offline_for,
+                        grace,
+                        diagnosis,
+                    )
+                    try:
+                        await self.on_health_event(ev)
+                    except Exception:
+                        logger.exception("[%s] Failed sending camera offline alert", cam.id)
 
-            offline_for = max(0.0, now - st.offline_since)
-            grace = (
-                self.settings.offline_grace_seconds
-                if st.ever_online
-                else self.settings.startup_grace_seconds
-            )
-            if not st.alerted_offline and offline_for >= grace:
-                try:
-                    diagnosis = await asyncio.to_thread(self._probe_fn, cam)
-                except Exception as exc:
-                    diagnosis = f"Probe error: {exc}"
-                ev = CameraHealthEvent(
-                    cam_id=cam.id,
-                    cam_name=cam.name,
-                    short_id=cam.short_id,
-                    online=False,
-                    offline_seconds=offline_for,
-                    diagnosis=diagnosis,
-                    timestamp=datetime.datetime.now(),
+            # Check repeated RTSP/capture error bursts (while not already alerted as continuously offline)
+            threshold = self.settings.error_burst_threshold
+            if threshold > 0 and not st.alerted_offline:
+                window = float(self.settings.error_burst_window_seconds)
+                err_count, last_detail, latest_err_ts = cam.recent_error_summary(window, now=now)
+                cooldown_ok = (
+                    st.last_error_alert_ts is None
+                    or (now - st.last_error_alert_ts) >= self.settings.error_alert_cooldown_seconds
                 )
-                st.alerted_offline = True
-                emitted.append(ev)
-                logger.warning(
-                    "[%s] Camera offline for %.0fs (>= %ds); sending Telegram alert: %s",
-                    cam.id,
-                    offline_for,
-                    grace,
-                    diagnosis,
-                )
-                try:
-                    await self.on_health_event(ev)
-                except Exception:
-                    logger.exception("[%s] Failed sending camera offline alert", cam.id)
+                has_fresh_error = latest_err_ts > (st.last_error_alert_ts or 0.0)
+                if err_count >= threshold and cooldown_ok and has_fresh_error:
+                    warn_ev = CameraHealthEvent(
+                        cam_id=cam.id,
+                        cam_name=cam.name,
+                        short_id=cam.short_id,
+                        online=cam.is_healthy,
+                        offline_seconds=0.0,
+                        diagnosis=last_detail or "Repeated RTSP stream/capture errors.",
+                        timestamp=datetime.datetime.now(),
+                        event_type="warning",
+                        error_count=err_count,
+                        window_seconds=window,
+                    )
+                    st.last_error_alert_ts = now
+                    emitted.append(warn_ev)
+                    logger.warning(
+                        "[%s] %d RTSP/capture errors in %.0fs; sending Telegram warning: %s",
+                        cam.id,
+                        err_count,
+                        window,
+                        warn_ev.diagnosis,
+                    )
+                    try:
+                        await self.on_health_event(warn_ev)
+                    except Exception:
+                        logger.exception("[%s] Failed sending camera RTSP warning alert", cam.id)
 
         return emitted
 

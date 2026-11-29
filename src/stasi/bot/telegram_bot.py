@@ -7,8 +7,10 @@ import datetime
 import html
 import io
 import logging
+import os
 import re
 import shutil
+import subprocess
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -159,6 +161,7 @@ BOT_COMMANDS: list[BotCommand] = [
     BotCommand("snap", "HD snapshot: /snap [cam|all]"),
     BotCommand("clip", "Record clip: /clip <cam> [seconds]"),
     BotCommand("status", "System health, modes & upload queue"),
+    BotCommand("logs", "View or live-tail logs: /logs [N|cam|err|live|file]"),
     BotCommand("arm", "Arm camera(s): /arm [cam|all]"),
     BotCommand("disarm", "Disarm camera(s): /disarm [cam|all]"),
     BotCommand("camid", "View or rename a camera's short ID"),
@@ -207,6 +210,7 @@ class StaSiTelegramBot:
         self._retention_stop = asyncio.Event()
         self._retention_task: Optional[asyncio.Task[None]] = None
         self._startup_task: Optional[asyncio.Task[None]] = None
+        self._live_log_tasks: dict[int, asyncio.Task[None]] = {}
 
     def set_auto_delete_hours(self, hours: int) -> int:
         if hours not in ALLOWED_AUTO_DELETE_HOURS:
@@ -383,6 +387,7 @@ class StaSiTelegramBot:
             [
                 InlineKeyboardButton("📸 All Snapshots", callback_data="all:snap"),
                 InlineKeyboardButton("📊 Status", callback_data="sys:status"),
+                InlineKeyboardButton("📜 Logs", callback_data="logs:view:all"),
             ]
         )
         rows.append(
@@ -534,13 +539,18 @@ class StaSiTelegramBot:
             )
         rows.append(sens_buttons)
 
-        # RTSP transport selector (live switchable per camera!)
+        # RTSP transport selector (live switchable per camera: Proxy vs Direct UDP/TCP!)
         rtsp_buttons: list[InlineKeyboardButton] = []
-        for tr in ("tcp", "udp"):
+        transport_choices: list[tuple[str, str]] = (
+            [("proxy", "🛡️ Proxy"), ("udp", "📡 UDP"), ("tcp", "📡 TCP")]
+            if self.config.app.mediamtx_rtsp_base
+            else [("tcp", "📡 RTSP: TCP"), ("udp", "📡 RTSP: UDP")]
+        )
+        for tr, lbl in transport_choices:
             prefix = "✅ " if cam.rtsp_transport == tr else ""
             rtsp_buttons.append(
                 InlineKeyboardButton(
-                    f"{prefix}📡 RTSP: {tr.upper()}",
+                    f"{prefix}{lbl}",
                     callback_data=f"rtsp:{cam.id}:{tr}",
                 )
             )
@@ -615,6 +625,7 @@ class StaSiTelegramBot:
             "<b>⚡ Slash Commands:</b>\n"
             "• <code>/menu</code> — Interactive camera &amp; PTZ control panel\n"
             "• <code>/status</code> — System health, camera states &amp; Drive queue\n"
+            f"• <code>/logs</code> — Recent logs (<code>/logs err</code>, <code>/logs {ex_id}</code>, <code>/logs live</code>, <code>/logs file</code>)\n"
             f"• <code>/mute {ex_id} 30</code> — Mute one camera for 30 min (supports <code>45m</code>, <code>2h</code>)\n"
             "• <code>/mute 30</code> or <code>/mute all 1h</code> — Mute all cameras\n"
             f"• <code>/unmute {ex_id}</code> or <code>/unmute</code> — Resume motion alerts\n"
@@ -1017,6 +1028,307 @@ class StaSiTelegramBot:
         )
         asyncio.create_task(self._record_and_send_manual_clip(chat_id, cam, duration_seconds=dur))
 
+    # ---- Log Viewer & Live Tail ----
+
+    def _log_file_path(self) -> Path:
+        return self.config.resolve_path(self.config.app.log_dir) / "stasi.log"
+
+    def _read_raw_log_lines(self, max_scan_lines: int = 800) -> list[str]:
+        log_path = self._log_file_path()
+        prev_path = log_path.with_name(f"{log_path.name}.1")
+        collected: list[str] = []
+        for candidate in (prev_path, log_path):
+            if candidate.exists():
+                try:
+                    txt = candidate.read_text(encoding="utf-8", errors="replace")
+                    collected.extend(txt.splitlines())
+                except OSError:
+                    pass
+        if not collected and os.name == "posix":
+            try:
+                res = subprocess.run(
+                    ["journalctl", "-u", "stasi.service", "-n", str(max_scan_lines), "--no-pager", "-o", "cat"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                )
+                if res.stdout:
+                    collected.extend(res.stdout.splitlines())
+            except Exception:
+                pass
+        return collected[-max_scan_lines:]
+
+    def _filter_log_lines(self, lines: list[str], filter_key: str, limit: int = 30) -> list[str]:
+        fk = (filter_key or "all").strip().lower()
+        if fk == "all":
+            matched = lines
+        elif fk in ("err", "warn", "error", "errors"):
+            needles = ("[warning]", "[error]", "[critical]", "runtimeerror", "traceback", "failed")
+            matched = [ln for ln in lines if any(n in ln.lower() for n in needles)]
+        elif fk in self.cameras:
+            cam = self.cameras[fk]
+            tokens = (f"[{cam.id.lower()}", f"{cam.id.lower()}_", cam.name.lower())
+            matched = [ln for ln in lines if any(t in ln.lower() for t in tokens)]
+        else:
+            matched = [ln for ln in lines if fk in ln.lower()]
+        return matched[-max(1, min(120, limit)) :]
+
+    def _format_logs_message(
+        self,
+        filter_key: str = "all",
+        limit: int = 30,
+        live_remaining_sec: Optional[int] = None,
+    ) -> str:
+        fk_low = (filter_key or "all").strip().lower()
+        if fk_low in ("mtx", "mediamtx", "proxy"):
+            mtx_path = self.config.resolve_path(self.config.app.log_dir) / "mediamtx.log"
+            raw_mtx = (
+                mtx_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if mtx_path.exists()
+                else []
+            )
+            selected = raw_mtx[-max(1, min(120, limit)) :]
+            scope_lbl = "MediaMTX Proxy"
+        else:
+            raw_lines = self._read_raw_log_lines()
+            selected = self._filter_log_lines(raw_lines, filter_key=filter_key, limit=limit)
+            if filter_key == "all":
+                scope_lbl = "All"
+            elif filter_key in ("err", "warn", "error", "errors"):
+                scope_lbl = "Warnings & Errors"
+            elif filter_key in self.cameras:
+                c = self.cameras[filter_key]
+                scope_lbl = f"{c.name} ({c.short_id})"
+            else:
+                scope_lbl = filter_key
+
+        now_str = datetime.datetime.now().strftime("%H:%M:%S")
+        if live_remaining_sec is not None and live_remaining_sec > 0:
+            header = (
+                f"🟢 <b>Live Logs — {html.escape(scope_lbl)}</b> "
+                f"(updating, {live_remaining_sec}s left | {now_str})"
+            )
+        elif live_remaining_sec == 0:
+            header = f"⏹ <b>Live Logs Ended — {html.escape(scope_lbl)}</b> ({now_str})"
+        else:
+            header = f"📜 <b>StaSi Logs — {html.escape(scope_lbl)}</b> ({now_str})"
+
+        if not selected:
+            return f"{header}\n\n<i>No matching log entries found.</i>"
+
+        compact: list[str] = []
+        for ln in selected:
+            # Strip leading YYYY-MM-DD for compact mobile width
+            s = re.sub(r"^\d{4}-\d{2}-\d{2}\s+", "", ln.strip())
+            compact.append(html.escape(s))
+
+        # Trim oldest lines so total HTML stays safely within Telegram's 4096-char limit
+        max_body_chars = 3550
+        while len(compact) > 1 and sum(len(x) + 1 for x in compact) > max_body_chars:
+            compact.pop(0)
+        body = "\n".join(compact)
+        if len(body) > max_body_chars:
+            body = body[-max_body_chars:]
+        return f"{header}\n<pre>{body}</pre>"
+
+    def _logs_markup(self, filter_key: str = "all", is_live: bool = False) -> InlineKeyboardMarkup:
+        fk = filter_key or "all"
+        if is_live:
+            return InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("⏹ Stop Live", callback_data=f"logs:stop:{fk}"),
+                        InlineKeyboardButton("📎 Full .txt", callback_data="logs:file"),
+                    ]
+                ]
+            )
+
+        filter_row: list[InlineKeyboardButton] = [
+            InlineKeyboardButton(
+                f"{'✅ ' if fk == 'all' else ''}All", callback_data="logs:view:all"
+            ),
+            InlineKeyboardButton(
+                f"{'✅ ' if fk == 'err' else ''}⚠️ Errors", callback_data="logs:view:err"
+            ),
+        ]
+        if self.config.app.mediamtx_rtsp_base:
+            filter_row.append(
+                InlineKeyboardButton(
+                    f"{'✅ ' if fk == 'mtx' else ''}🛡️ MTX", callback_data="logs:view:mtx"
+                )
+            )
+
+        cam_rows: list[list[InlineKeyboardButton]] = []
+        cam_btns = [
+            InlineKeyboardButton(
+                f"{'✅ ' if fk == cam.id else ''}📹 {cam.short_id}",
+                callback_data=f"logs:view:{cam.id}",
+            )
+            for cam in self.cameras.values()
+        ]
+        for idx in range(0, len(cam_btns), 4):
+            cam_rows.append(cam_btns[idx : idx + 4])
+
+        action_row = [
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"logs:view:{fk}"),
+            InlineKeyboardButton("🟢 Live 60s", callback_data=f"logs:live:{fk}"),
+            InlineKeyboardButton("📎 Full .txt", callback_data="logs:file"),
+        ]
+        return InlineKeyboardMarkup(
+            [
+                filter_row,
+                *cam_rows,
+                action_row,
+                [InlineKeyboardButton("⬅️ Main Menu", callback_data="menu:main")],
+            ]
+        )
+
+    def _cancel_live_log_task(self, chat_id: int) -> None:
+        existing = self._live_log_tasks.pop(chat_id, None)
+        if existing and not existing.done():
+            existing.cancel()
+
+    async def _send_log_file(self, chat_id: int) -> None:
+        if not self._app:
+            return
+        lines = self._read_raw_log_lines(max_scan_lines=3000)
+        content = ("\n".join(lines) + "\n").encode("utf-8") if lines else b"No log entries yet.\n"
+        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        buf = io.BytesIO(content)
+        buf.name = f"stasi_logs_{ts}.txt"
+        msg = await self._app.bot.send_document(
+            chat_id=chat_id,
+            document=buf,
+            filename=buf.name,
+            caption=f"📎 StaSi log dump ({len(lines)} lines)",
+        )
+        if msg:
+            self._track_message(chat_id, msg.message_id, kind="logs")
+
+    async def _run_live_log_tail(
+        self,
+        chat_id: int,
+        message_id: int,
+        filter_key: str = "all",
+        limit: int = 25,
+        duration_sec: int = 60,
+        interval_sec: int = 5,
+    ) -> None:
+        if not self._app:
+            return
+        deadline = time.monotonic() + duration_sec
+        last_rendered = ""
+        try:
+            while self._app:
+                rem = max(0, int(round(deadline - time.monotonic())))
+                if rem <= 0:
+                    break
+                await asyncio.sleep(min(interval_sec, rem))
+                rem = max(0, int(round(deadline - time.monotonic())))
+                if rem <= 0:
+                    break
+                text = self._format_logs_message(
+                    filter_key=filter_key, limit=limit, live_remaining_sec=rem
+                )
+                if text != last_rendered:
+                    last_rendered = text
+                    try:
+                        await self._app.bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            text=text,
+                            reply_markup=self._logs_markup(filter_key, is_live=True),
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except BadRequest as exc:
+                        if "not modified" not in str(exc).lower():
+                            break
+                    except (NetworkError, TimedOut):
+                        pass
+
+            final_text = self._format_logs_message(
+                filter_key=filter_key, limit=limit, live_remaining_sec=0
+            )
+            try:
+                await self._app.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text=final_text,
+                    reply_markup=self._logs_markup(filter_key, is_live=False),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._live_log_tasks.get(chat_id) is asyncio.current_task():
+                self._live_log_tasks.pop(chat_id, None)
+
+    async def _cmd_logs(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_authorized(update) or not update.effective_message or not update.effective_chat:
+            return
+        chat_id = update.effective_chat.id
+        args = [a.strip() for a in (context.args or []) if a.strip()]
+
+        limit = 30
+        filter_key = "all"
+        want_file = False
+        want_live = False
+
+        for tok in args:
+            low = tok.lower()
+            if low.isdigit():
+                limit = max(5, min(100, int(low)))
+            elif low in ("file", "full", "txt", "download"):
+                want_file = True
+            elif low in ("live", "tail", "follow"):
+                want_live = True
+            elif low in ("err", "warn", "error", "errors", "warnings"):
+                filter_key = "err"
+            elif low == "all":
+                filter_key = "all"
+            else:
+                cam = self.resolve_camera(low)
+                filter_key = cam.id if cam else low
+
+        if want_file:
+            await self._send_log_file(chat_id)
+            return
+
+        self._cancel_live_log_task(chat_id)
+        if want_live:
+            text = self._format_logs_message(
+                filter_key=filter_key, limit=min(limit, 25), live_remaining_sec=60
+            )
+            msg = await update.effective_message.reply_text(
+                text,
+                reply_markup=self._logs_markup(filter_key, is_live=True),
+                parse_mode=ParseMode.HTML,
+            )
+            if msg:
+                self._track_message(chat_id, msg.message_id, kind="logs")
+                self._live_log_tasks[chat_id] = asyncio.create_task(
+                    self._run_live_log_tail(
+                        chat_id=chat_id,
+                        message_id=msg.message_id,
+                        filter_key=filter_key,
+                        limit=min(limit, 25),
+                    ),
+                    name=f"live-logs-{chat_id}",
+                )
+            return
+
+        text = self._format_logs_message(filter_key=filter_key, limit=limit)
+        await self._reply_tracked(
+            update,
+            text,
+            kind="logs",
+            reply_markup=self._logs_markup(filter_key, is_live=False),
+            parse_mode=ParseMode.HTML,
+        )
+
     async def _safe_answer(self, query, text: Optional[str] = None, show_alert: bool = False) -> None:
         """Answers a Telegram callback query with one retry on transient network drops, never aborting the action."""
         for attempt in range(2):
@@ -1074,6 +1386,64 @@ class StaSiTelegramBot:
                     await self._edit_or_send(query, self._build_status_text(), self._main_menu_markup())
                 elif parts[1] == "help":
                     await self._edit_or_send(query, self._build_help_text(), self._main_menu_markup())
+                return
+
+            if action == "logs" and len(parts) > 1:
+                sub = parts[1]
+                fk = parts[2] if len(parts) >= 3 else "all"
+                if sub == "file":
+                    await self._safe_answer(query, "Uploading log file...")
+                    await self._send_log_file(chat_id)
+                elif sub == "stop":
+                    self._cancel_live_log_task(chat_id)
+                    await self._safe_answer(query, "Stopped live tail")
+                    await self._edit_or_send(
+                        query,
+                        self._format_logs_message(filter_key=fk, limit=30, live_remaining_sec=0),
+                        self._logs_markup(fk, is_live=False),
+                    )
+                elif sub == "live":
+                    self._cancel_live_log_task(chat_id)
+                    await self._safe_answer(query, "Starting 60s live log tail...")
+                    text = self._format_logs_message(filter_key=fk, limit=25, live_remaining_sec=60)
+                    if query.message and query.message.text:
+                        try:
+                            await query.edit_message_text(
+                                text,
+                                reply_markup=self._logs_markup(fk, is_live=True),
+                                parse_mode=ParseMode.HTML,
+                            )
+                            msg_id = query.message.message_id
+                        except Exception:
+                            sent = await self._send_message_retry(
+                                chat_id=chat_id,
+                                text=text,
+                                reply_markup=self._logs_markup(fk, is_live=True),
+                                parse_mode=ParseMode.HTML,
+                            )
+                            msg_id = sent.message_id if sent else 0
+                    else:
+                        sent = await self._send_message_retry(
+                            chat_id=chat_id,
+                            text=text,
+                            reply_markup=self._logs_markup(fk, is_live=True),
+                            parse_mode=ParseMode.HTML,
+                        )
+                        msg_id = sent.message_id if sent else 0
+                    if msg_id:
+                        self._track_message(chat_id, msg_id, kind="logs")
+                        self._live_log_tasks[chat_id] = asyncio.create_task(
+                            self._run_live_log_tail(chat_id=chat_id, message_id=msg_id, filter_key=fk),
+                            name=f"live-logs-{chat_id}",
+                        )
+                else:
+                    self._cancel_live_log_task(chat_id)
+                    await self._safe_answer(query)
+                    await self._edit_or_send(
+                        query,
+                        self._format_logs_message(filter_key=fk, limit=30),
+                        self._logs_markup(fk, is_live=False),
+                    )
                 return
 
             if action == "autodel" and len(parts) > 1:
@@ -1238,7 +1608,7 @@ class StaSiTelegramBot:
                 )
             elif action == "rtsp" and len(parts) == 3:
                 new_tr = parts[2].lower()
-                if new_tr not in ("udp", "tcp"):
+                if new_tr not in ("udp", "tcp", "proxy"):
                     await self._safe_answer(query, "Invalid transport", show_alert=True)
                     return
                 await self._safe_answer(query, f"Switching RTSP to {new_tr.upper()}...")
@@ -1456,13 +1826,21 @@ class StaSiTelegramBot:
                     break
 
     async def send_camera_health_alert(self, event: CameraHealthEvent) -> None:
-        """Sends a Telegram notification when a camera goes offline or comes back online."""
+        """Sends a Telegram notification when a camera goes offline, recovers, or hits repeated RTSP errors."""
         if not self._app or not self.allowed_ids:
             return
 
         dur_str = _format_duration_seconds(event.offline_seconds)
         time_str = event.timestamp.strftime("%H:%M:%S")
-        if event.online:
+        if event.event_type == "warning":
+            win_str = _format_duration_seconds(event.window_seconds or 600.0)
+            text = (
+                f"⚠️ <b>Camera RTSP Warning — {html.escape(event.cam_name)}</b> "
+                f"(<code>{html.escape(event.short_id)}</code>)\n"
+                f"🕒 {time_str} | <b>{event.error_count} errors</b> in last <b>{win_str}</b>\n"
+                f"ℹ️ <code>{html.escape(event.diagnosis)}</code>"
+            )
+        elif event.online:
             text = (
                 f"🟢 <b>Camera Back Online — {html.escape(event.cam_name)}</b> "
                 f"(<code>{html.escape(event.short_id)}</code>)\n"
@@ -1480,6 +1858,7 @@ class StaSiTelegramBot:
             [
                 [
                     InlineKeyboardButton("🎮 Control", callback_data=f"cam:{event.cam_id}"),
+                    InlineKeyboardButton("📜 Logs", callback_data=f"logs:view:{event.cam_id}"),
                     InlineKeyboardButton("📊 Status", callback_data="sys:status"),
                 ]
             ]
@@ -1715,6 +2094,7 @@ class StaSiTelegramBot:
         self._app.add_handler(CommandHandler("menu", self._cmd_menu))
         self._app.add_handler(CommandHandler("help", self._cmd_help))
         self._app.add_handler(CommandHandler("status", self._cmd_status))
+        self._app.add_handler(CommandHandler("logs", self._cmd_logs))
         self._app.add_handler(CommandHandler("arm", self._cmd_arm))
         self._app.add_handler(CommandHandler("disarm", self._cmd_disarm))
         self._app.add_handler(CommandHandler("mute", self._cmd_mute))
@@ -1809,6 +2189,9 @@ class StaSiTelegramBot:
 
     async def stop(self) -> None:
         self._retention_stop.set()
+        for task in list(self._live_log_tasks.values()):
+            task.cancel()
+        self._live_log_tasks.clear()
         if self._startup_task:
             self._startup_task.cancel()
             try:

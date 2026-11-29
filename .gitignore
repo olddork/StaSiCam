@@ -28,5 +28,6 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Text files
+# Text files & local backups
 *.txt
+.backup_*/
