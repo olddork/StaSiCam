@@ -480,6 +480,12 @@ class CameraRecorder:
             if self.rtsp_transport == "proxy" and self.mediamtx and self.mediamtx.enabled:
                 waiting_logged = False
                 wait_started = time.monotonic()
+                distinct_sub = bool(self.cam.sub_rtsp and self.cam.sub_rtsp != self.cam.main_rtsp)
+                upstream_reason = (
+                    "TCP reconnect / stale camera slot or Wi-Fi drop"
+                    if distinct_sub
+                    else "UDP timeout / Wi-Fi drop"
+                )
                 while not self._stop_bg.is_set():
                     state, _chunk_wait, _rereg = await self.mediamtx.wait_until_path_ready(
                         self.cam.id,
@@ -487,7 +493,7 @@ class CameraRecorder:
                         self.cam.main_rtsp,
                         self.cam.sub_rtsp,
                         stop_event=self._stop_bg,
-                        max_wait_seconds=12.0,
+                        max_wait_seconds=20.0,
                         poll_interval=1.0,
                     )
                     total_wait = time.monotonic() - wait_started
@@ -513,13 +519,15 @@ class CameraRecorder:
                     if not waiting_logged:
                         waiting_logged = True
                         logger.warning(
-                            "[%s] MediaMTX main stream not ready (camera/Wi-Fi drop); waiting for upstream recovery",
+                            "[%s] MediaMTX main stream not ready after %.0fs (%s); waiting for upstream recovery",
                             self.cam.id,
+                            total_wait,
+                            upstream_reason,
                         )
                         if self.on_upstream_drop:
                             try:
                                 self.on_upstream_drop(
-                                    "Camera upstream stream lost in MediaMTX (UDP timeout / Wi-Fi drop)"
+                                    f"Camera main stream lost in MediaMTX ({upstream_reason})"
                                 )
                             except Exception:
                                 pass

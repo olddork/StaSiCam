@@ -30,4 +30,5 @@ Thumbs.db
 
 # Text files & local backups
 *.txt
+*.TXT
 .backup_*/
