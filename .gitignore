@@ -32,3 +32,10 @@ Thumbs.db
 *.txt
 *.TXT
 .backup_*/
+
+# Local scratch / evaluation scripts
+cameval.py
+fetchlogs.py
+rebooter.py
+sconvif.py
+stasi_package_evaluation_code_review.md
