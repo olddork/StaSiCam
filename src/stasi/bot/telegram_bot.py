@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import html
 import io
 import logging
@@ -15,7 +16,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Awaitable, Callable, Coroutine, Optional, TypeVar
 
 import psutil
 from PIL import Image
@@ -36,7 +37,6 @@ from telegram.ext import (
 )
 
 from stasi.bot.retention import (
-    ALLOWED_AUTO_DELETE_HOURS,
     MessageRetentionStore,
     format_auto_delete_label,
     normalize_auto_delete_hours,
@@ -44,6 +44,8 @@ from stasi.bot.retention import (
 from stasi.camera.health import CameraHealthEvent
 from stasi.camera.worker import CameraWorker, MotionAlertEvent
 from stasi.config import (
+    ALLOWED_AUTO_DELETE_HOURS,
+    VALID_RTSP_TRANSPORTS,
     RecordingMode,
     RuntimeStateStore,
     Sensitivity,
@@ -54,6 +56,7 @@ from stasi.ptz import PTZDirection
 from stasi.storage.queue import UploadJob, UploadQueueManager
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 STEP_PRESETS = [
     ("short", "Short", 0.5),
@@ -135,6 +138,38 @@ def _build_jpeg_thumbnail(snapshot_path: Path) -> Optional[bytes]:
         return None
 
 
+def _read_tail_lines(path: Path, max_lines: int, chunk_size: int = 65536) -> list[str]:
+    """Reads up to the last `max_lines` lines from `path` without loading multi-MB files."""
+    if max_lines <= 0 or not path.exists():
+        return []
+    max_bytes = max(262_144, max_lines * 512)
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            file_size = fh.tell()
+            if file_size <= 0:
+                return []
+            offset = file_size
+            chunks: list[bytes] = []
+            bytes_read = 0
+            newline_count = 0
+            while offset > 0 and bytes_read < max_bytes and newline_count <= max_lines:
+                step = min(chunk_size, offset, max_bytes - bytes_read)
+                offset -= step
+                fh.seek(offset, os.SEEK_SET)
+                data = fh.read(step)
+                chunks.append(data)
+                bytes_read += len(data)
+                newline_count += data.count(b"\n")
+        raw = b"".join(reversed(chunks))
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        if offset > 0 and len(lines) > 1:
+            lines = lines[1:]
+        return lines[-max_lines:]
+    except OSError:
+        return []
+
+
 @dataclass
 class MergedAlertState:
     """Tracks a single per-event Telegram notification across photo -> video -> Drive links."""
@@ -146,7 +181,6 @@ class MergedAlertState:
     time_str: str
     changed_percent: float
     chat_messages: dict[int, int] = field(default_factory=dict)  # chat_id -> message_id
-    has_video: bool = False
     status_note: str = "⏳ <i>Recording clip...</i>"
     snap_drive_url: Optional[str] = None
     clip_drive_url: Optional[str] = None
@@ -211,6 +245,61 @@ class StaSiTelegramBot:
         self._retention_task: Optional[asyncio.Task[None]] = None
         self._startup_task: Optional[asyncio.Task[None]] = None
         self._live_log_tasks: dict[int, asyncio.Task[None]] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._log_filter_tokens: OrderedDict[str, str] = OrderedDict()
+        self._preset_tokens: OrderedDict[str, str] = OrderedDict()
+        self._answered_queries: OrderedDict[int | str, None] = OrderedDict()
+
+    def _spawn_bg_task(
+        self, coro: Coroutine[Any, Any, Any], *, name: Optional[str] = None
+    ) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro, name=name)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
+    def _encode_log_cb(self, sub: str, filter_key: str) -> str:
+        fk = filter_key or "all"
+        raw = f"logs:{sub}:{fk}"
+        if ":" not in fk and not fk.startswith("~") and len(raw.encode("utf-8")) <= 64:
+            return raw
+        digest = "~" + hashlib.sha1(fk.encode("utf-8")).hexdigest()[:10]
+        self._log_filter_tokens[digest] = fk
+        self._log_filter_tokens.move_to_end(digest)
+        while len(self._log_filter_tokens) > 64:
+            self._log_filter_tokens.popitem(last=False)
+        return f"logs:{sub}:{digest}"
+
+    def _decode_log_filter(self, token: str) -> str:
+        if token.startswith("~"):
+            return self._log_filter_tokens.get(token, "all")
+        return token or "all"
+
+    def _encode_preset_cb(self, cam_id: str, preset_token: str) -> str:
+        raw = f"preset:{cam_id}:{preset_token}"
+        if ":" not in preset_token and not preset_token.startswith("~") and len(raw.encode("utf-8")) <= 64:
+            return raw
+        digest = "~" + hashlib.sha1(preset_token.encode("utf-8")).hexdigest()[:10]
+        cache_key = f"{cam_id}:{digest}"
+        self._preset_tokens[cache_key] = preset_token
+        self._preset_tokens.move_to_end(cache_key)
+        while len(self._preset_tokens) > 128:
+            self._preset_tokens.popitem(last=False)
+        return f"preset:{cam_id}:{digest}"
+
+    async def _resolve_preset_token(self, cam: CameraWorker, token_arg: str) -> Optional[str]:
+        if not token_arg.startswith("~"):
+            return token_arg
+        cache_key = f"{cam.id}:{token_arg}"
+        cached = self._preset_tokens.get(cache_key)
+        if cached is not None:
+            return cached
+        for preset in await cam.list_presets():
+            digest = "~" + hashlib.sha1(preset.token.encode("utf-8")).hexdigest()[:10]
+            if digest == token_arg:
+                self._preset_tokens[cache_key] = preset.token
+                return preset.token
+        return None
 
     def set_auto_delete_hours(self, hours: int) -> int:
         if hours not in ALLOWED_AUTO_DELETE_HOURS:
@@ -564,7 +653,7 @@ class StaSiTelegramBot:
         )
         return InlineKeyboardMarkup(rows)
 
-    def _build_status_text(self) -> str:
+    async def _build_status_text(self) -> str:
         lines = ["<b>📊 StaSi System Status</b>\n"]
         for cam in self.cameras.values():
             rem_mins = max(1, (cam.mute_remaining_seconds() + 59) // 60) if cam.is_muted else 0
@@ -580,7 +669,16 @@ class StaSiTelegramBot:
                 f"<code>{cam.recording_mode.value}</code> / <code>{cam.rtsp_transport}</code> / {cam.sensitivity.value}{mute}{offline_note}"
             )
 
-        q = self.upload_queue.get_stats()
+        data_dir = self.config.resolve_path(self.config.app.data_dir)
+
+        def _collect_stats() -> tuple[Any, Any, float, Any]:
+            q_stats = self.upload_queue.get_stats()
+            vm_info = psutil.virtual_memory()
+            cpu_pct = psutil.cpu_percent(interval=0.1)
+            disk_info = shutil.disk_usage(data_dir if data_dir.exists() else Path("."))
+            return q_stats, vm_info, cpu_pct, disk_info
+
+        q, vm, cpu, disk = await asyncio.to_thread(_collect_stats)
         lines.append("")
         lines.append(f"<b>☁️ Upload Queue ({html.escape(self.upload_queue.backend.name)})</b>")
         lines.append(
@@ -591,10 +689,6 @@ class StaSiTelegramBot:
         if q.last_error:
             lines.append(f"Last Error: <code>{html.escape(q.last_error[:140])}</code>")
 
-        vm = psutil.virtual_memory()
-        cpu = psutil.cpu_percent(interval=0.1)
-        data_dir = self.config.resolve_path(self.config.app.data_dir)
-        disk = shutil.disk_usage(data_dir if data_dir.exists() else Path("."))
         lines.append("")
         lines.append("<b>💻 Host Health</b>")
         lines.append(
@@ -697,8 +791,10 @@ class StaSiTelegramBot:
         chat_id = update.effective_chat.id
         if self.allowed_ids and not self._is_authorized(update):
             return
-        await update.effective_message.reply_text(
+        await self._reply_tracked(
+            update,
             f"Your Telegram Chat ID is: <code>{chat_id}</code>",
+            kind="whoami",
             parse_mode=ParseMode.HTML,
         )
 
@@ -727,9 +823,10 @@ class StaSiTelegramBot:
     async def _cmd_status(self, update: Update, _context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update) or not update.effective_message:
             return
+        status_text = await self._build_status_text()
         await self._reply_tracked(
             update,
-            self._build_status_text(),
+            status_text,
             kind="status",
             reply_markup=self._main_menu_markup(),
             parse_mode=ParseMode.HTML,
@@ -762,7 +859,7 @@ class StaSiTelegramBot:
 
         self.set_auto_delete_hours(parsed)
         if parsed > 0:
-            asyncio.create_task(self.sweep_expired_messages(), name="autodelete-sweep-now")
+            self._spawn_bg_task(self.sweep_expired_messages(), name="autodelete-sweep-now")
         await self._reply_tracked(
             update,
             self._build_autodelete_text(),
@@ -777,25 +874,35 @@ class StaSiTelegramBot:
         cam = self.resolve_camera(arg)
         return [cam] if cam else None
 
+    def _format_targets_label(
+        self, targets: list[CameraWorker], *, all_label: str = "all cameras"
+    ) -> str:
+        if len(targets) == len(self.cameras):
+            return all_label
+        return f"<b>{html.escape(targets[0].name)}</b> (<code>{html.escape(targets[0].short_id)}</code>)"
+
+    async def _reply_unknown_camera(self, update: Update, kind: str) -> None:
+        await self._reply_tracked(
+            update,
+            f"⚠️ Unknown camera. Available IDs: {self._camera_list_hint()}",
+            kind=kind,
+            parse_mode=ParseMode.HTML,
+        )
+
     async def _cmd_arm(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update) or not update.effective_message:
             return
         targets = self._resolve_target_list(context.args[0] if context.args else None)
         if not targets:
-            await update.effective_message.reply_text(
-                f"⚠️ Unknown camera. Available IDs: {self._camera_list_hint()}",
-                parse_mode=ParseMode.HTML,
-            )
+            await self._reply_unknown_camera(update, kind="arm")
             return
         for cam in targets:
             cam.set_armed(True)
-        label = (
-            "All cameras"
-            if len(targets) == len(self.cameras)
-            else f"<b>{html.escape(targets[0].name)}</b> (<code>{html.escape(targets[0].short_id)}</code>)"
-        )
-        await update.effective_message.reply_text(
+        label = self._format_targets_label(targets, all_label="All cameras")
+        await self._reply_tracked(
+            update,
             f"🛡️ {label} <b>ARMED</b>.",
+            kind="arm",
             reply_markup=self._main_menu_markup(),
             parse_mode=ParseMode.HTML,
         )
@@ -805,20 +912,15 @@ class StaSiTelegramBot:
             return
         targets = self._resolve_target_list(context.args[0] if context.args else None)
         if not targets:
-            await update.effective_message.reply_text(
-                f"⚠️ Unknown camera. Available IDs: {self._camera_list_hint()}",
-                parse_mode=ParseMode.HTML,
-            )
+            await self._reply_unknown_camera(update, kind="disarm")
             return
         for cam in targets:
             cam.set_armed(False)
-        label = (
-            "All cameras"
-            if len(targets) == len(self.cameras)
-            else f"<b>{html.escape(targets[0].name)}</b> (<code>{html.escape(targets[0].short_id)}</code>)"
-        )
-        await update.effective_message.reply_text(
+        label = self._format_targets_label(targets, all_label="All cameras")
+        await self._reply_tracked(
+            update,
             f"💤 {label} <b>DISARMED</b>.",
+            kind="disarm",
             reply_markup=self._main_menu_markup(),
             parse_mode=ParseMode.HTML,
         )
@@ -828,8 +930,10 @@ class StaSiTelegramBot:
             return
         args = context.args or []
         if not args:
-            await update.effective_message.reply_text(
+            await self._reply_tracked(
+                update,
                 self._build_mute_overview_text(),
+                kind="mute",
                 reply_markup=self._mute_menu_markup(),
                 parse_mode=ParseMode.HTML,
             )
@@ -859,9 +963,11 @@ class StaSiTelegramBot:
 
         if not targets or minutes is None:
             ex_id = next(iter(self.cameras.values())).short_id if self.cameras else "wg"
-            await update.effective_message.reply_text(
+            await self._reply_tracked(
+                update,
                 f"⚠️ Usage: <code>/mute &lt;camera|all&gt; &lt;minutes&gt;</code> (e.g. <code>/mute {html.escape(ex_id)} 30</code> or <code>/mute {html.escape(ex_id)} 2h</code>)\n"
                 f"Cameras: {self._camera_list_hint()}",
+                kind="mute",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -869,13 +975,11 @@ class StaSiTelegramBot:
         if minutes <= 0:
             for cam in targets:
                 cam.unmute()
-            label = (
-                "all cameras"
-                if len(targets) == len(self.cameras)
-                else f"<b>{html.escape(targets[0].name)}</b> (<code>{html.escape(targets[0].short_id)}</code>)"
-            )
-            await update.effective_message.reply_text(
+            label = self._format_targets_label(targets)
+            await self._reply_tracked(
+                update,
                 f"🔊 Unmuted {label}.",
+                kind="mute",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -889,10 +993,12 @@ class StaSiTelegramBot:
             target_desc = "all cameras"
         else:
             unmute_cb = f"mute:{targets[0].id}:0"
-            target_desc = f"<b>{html.escape(targets[0].name)}</b> (<code>{html.escape(targets[0].short_id)}</code>)"
+            target_desc = self._format_targets_label([targets[0]])
 
-        await update.effective_message.reply_text(
+        await self._reply_tracked(
+            update,
             f"🔇 Muted {target_desc} for <b>{format_minutes(minutes)}</b> (until {until_str}).",
+            kind="mute",
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("🔊 Unmute Now", callback_data=unmute_cb)]]
             ),
@@ -904,20 +1010,15 @@ class StaSiTelegramBot:
             return
         targets = self._resolve_target_list(context.args[0] if context.args else None)
         if not targets:
-            await update.effective_message.reply_text(
-                f"⚠️ Unknown camera. Available IDs: {self._camera_list_hint()}",
-                parse_mode=ParseMode.HTML,
-            )
+            await self._reply_unknown_camera(update, kind="unmute")
             return
         for cam in targets:
             cam.unmute()
-        label = (
-            "all cameras"
-            if len(targets) == len(self.cameras)
-            else f"<b>{html.escape(targets[0].name)}</b> (<code>{html.escape(targets[0].short_id)}</code>)"
-        )
-        await update.effective_message.reply_text(
+        label = self._format_targets_label(targets)
+        await self._reply_tracked(
+            update,
             f"🔊 Unmuted {label}.",
+            kind="unmute",
             parse_mode=ParseMode.HTML,
         )
 
@@ -938,13 +1039,17 @@ class StaSiTelegramBot:
                 f"To adjust live: <code>/camid {html.escape(ex)} newid</code>\n"
                 "(Also configurable via <code>short_id:</code> in <code>config/cameras.yaml</code>.)"
             )
-            await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+            await self._reply_tracked(
+                update, "\n".join(lines), kind="camid", parse_mode=ParseMode.HTML
+            )
             return
 
         cam = self.resolve_camera(args[0])
         if not cam:
-            await update.effective_message.reply_text(
+            await self._reply_tracked(
+                update,
                 f"⚠️ Camera <code>{html.escape(args[0])}</code> not found. Current IDs: {self._camera_list_hint()}",
+                kind="camid",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -952,8 +1057,10 @@ class StaSiTelegramBot:
         candidate = normalize_short_id(args[1])
         for other in self.cameras.values():
             if other.id != cam.id and (other.short_id == candidate or other.id.lower() == candidate):
-                await update.effective_message.reply_text(
+                await self._reply_tracked(
+                    update,
                     f"⚠️ ID <code>{html.escape(candidate)}</code> is already used by <b>{html.escape(other.name)}</b>.",
+                    kind="camid",
                     parse_mode=ParseMode.HTML,
                 )
                 return
@@ -961,12 +1068,16 @@ class StaSiTelegramBot:
         try:
             updated = cam.set_short_id(args[1])
         except ValueError as exc:
-            await update.effective_message.reply_text(f"⚠️ {html.escape(str(exc))}", parse_mode=ParseMode.HTML)
+            await self._reply_tracked(
+                update, f"⚠️ {html.escape(str(exc))}", kind="camid", parse_mode=ParseMode.HTML
+            )
             return
 
-        await update.effective_message.reply_text(
+        await self._reply_tracked(
+            update,
             f"✅ Short ID for <b>{html.escape(cam.name)}</b> set to <code>{html.escape(updated)}</code> "
             f"(e.g. <code>/mute {html.escape(updated)} 30</code>).",
+            kind="camid",
             parse_mode=ParseMode.HTML,
         )
 
@@ -976,13 +1087,10 @@ class StaSiTelegramBot:
         chat_id = update.effective_chat.id
         targets = self._resolve_target_list(context.args[0] if context.args else None)
         if not targets:
-            await update.effective_message.reply_text(
-                f"⚠️ Unknown camera. Available IDs: {self._camera_list_hint()}",
-                parse_mode=ParseMode.HTML,
-            )
+            await self._reply_unknown_camera(update, kind="snap")
             return
         for cam in targets:
-            await self._send_snapshot(chat_id, cam, upload=False)
+            await self._send_snapshot(chat_id, cam)
 
     async def _cmd_clip(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._is_authorized(update) or not update.effective_message or not update.effective_chat:
@@ -1004,8 +1112,10 @@ class StaSiTelegramBot:
                     for c in self.cameras.values()
                 ]
                 ex = next(iter(self.cameras.values())).short_id if self.cameras else "wg"
-                await update.effective_message.reply_text(
+                await self._reply_tracked(
+                    update,
                     f"Select a camera to record, or run <code>/clip {html.escape(ex)} 15</code>:",
+                    kind="clip",
                     reply_markup=InlineKeyboardMarkup(rows),
                     parse_mode=ParseMode.HTML,
                 )
@@ -1013,20 +1123,22 @@ class StaSiTelegramBot:
         else:
             cam = self.resolve_camera(args[0])
             if not cam:
-                await update.effective_message.reply_text(
-                    f"⚠️ Unknown camera. Available IDs: {self._camera_list_hint()}",
-                    parse_mode=ParseMode.HTML,
-                )
+                await self._reply_unknown_camera(update, kind="clip")
                 return
             dur = self.config.recording.manual_clip_seconds
             if len(args) >= 2 and args[1].isdigit():
                 dur = max(3, min(60, int(args[1])))
 
-        await update.effective_message.reply_text(
+        await self._reply_tracked(
+            update,
             f"🎥 Recording {dur}s HD clip from <b>{html.escape(cam.name)}</b>...",
+            kind="clip",
             parse_mode=ParseMode.HTML,
         )
-        asyncio.create_task(self._record_and_send_manual_clip(chat_id, cam, duration_seconds=dur))
+        self._spawn_bg_task(
+            self._record_and_send_manual_clip(chat_id, cam, duration_seconds=dur),
+            name=f"manual-clip-{cam.id}",
+        )
 
     # ---- Log Viewer & Live Tail ----
 
@@ -1036,14 +1148,10 @@ class StaSiTelegramBot:
     def _read_raw_log_lines(self, max_scan_lines: int = 800) -> list[str]:
         log_path = self._log_file_path()
         prev_path = log_path.with_name(f"{log_path.name}.1")
-        collected: list[str] = []
-        for candidate in (prev_path, log_path):
-            if candidate.exists():
-                try:
-                    txt = candidate.read_text(encoding="utf-8", errors="replace")
-                    collected.extend(txt.splitlines())
-                except OSError:
-                    pass
+        collected = _read_tail_lines(log_path, max_scan_lines)
+        if len(collected) < max_scan_lines and prev_path.exists():
+            older = _read_tail_lines(prev_path, max_scan_lines - len(collected))
+            collected = older + collected
         if not collected and os.name == "posix":
             try:
                 res = subprocess.run(
@@ -1079,20 +1187,18 @@ class StaSiTelegramBot:
         filter_key: str = "all",
         limit: int = 30,
         live_remaining_sec: Optional[int] = None,
+        raw_lines: Optional[list[str]] = None,
     ) -> str:
         fk_low = (filter_key or "all").strip().lower()
         if fk_low in ("mtx", "mediamtx", "proxy"):
             mtx_path = self.config.resolve_path(self.config.app.log_dir) / "mediamtx.log"
-            raw_mtx = (
-                mtx_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                if mtx_path.exists()
-                else []
-            )
-            selected = raw_mtx[-max(1, min(120, limit)) :]
+            capped = max(1, min(120, limit))
+            raw_mtx = raw_lines if raw_lines is not None else _read_tail_lines(mtx_path, capped)
+            selected = raw_mtx[-capped:]
             scope_lbl = "MediaMTX Proxy"
         else:
-            raw_lines = self._read_raw_log_lines()
-            selected = self._filter_log_lines(raw_lines, filter_key=filter_key, limit=limit)
+            loaded_lines = raw_lines if raw_lines is not None else self._read_raw_log_lines()
+            selected = self._filter_log_lines(loaded_lines, filter_key=filter_key, limit=limit)
             if filter_key == "all":
                 scope_lbl = "All"
             elif filter_key in ("err", "warn", "error", "errors"):
@@ -1132,13 +1238,32 @@ class StaSiTelegramBot:
             body = body[-max_body_chars:]
         return f"{header}\n<pre>{body}</pre>"
 
+    async def _render_logs_message(
+        self,
+        filter_key: str = "all",
+        limit: int = 30,
+        live_remaining_sec: Optional[int] = None,
+    ) -> str:
+        fk_low = (filter_key or "all").strip().lower()
+        if fk_low in ("mtx", "mediamtx", "proxy"):
+            mtx_path = self.config.resolve_path(self.config.app.log_dir) / "mediamtx.log"
+            raw_lines = await asyncio.to_thread(_read_tail_lines, mtx_path, max(1, min(120, limit)))
+        else:
+            raw_lines = await asyncio.to_thread(self._read_raw_log_lines)
+        return self._format_logs_message(
+            filter_key=filter_key,
+            limit=limit,
+            live_remaining_sec=live_remaining_sec,
+            raw_lines=raw_lines,
+        )
+
     def _logs_markup(self, filter_key: str = "all", is_live: bool = False) -> InlineKeyboardMarkup:
         fk = filter_key or "all"
         if is_live:
             return InlineKeyboardMarkup(
                 [
                     [
-                        InlineKeyboardButton("⏹ Stop Live", callback_data=f"logs:stop:{fk}"),
+                        InlineKeyboardButton("⏹ Stop Live", callback_data=self._encode_log_cb("stop", fk)),
                         InlineKeyboardButton("📎 Full .txt", callback_data="logs:file"),
                     ]
                 ]
@@ -1163,7 +1288,7 @@ class StaSiTelegramBot:
         cam_btns = [
             InlineKeyboardButton(
                 f"{'✅ ' if fk == cam.id else ''}📹 {cam.short_id}",
-                callback_data=f"logs:view:{cam.id}",
+                callback_data=self._encode_log_cb("view", cam.id),
             )
             for cam in self.cameras.values()
         ]
@@ -1171,8 +1296,8 @@ class StaSiTelegramBot:
             cam_rows.append(cam_btns[idx : idx + 4])
 
         action_row = [
-            InlineKeyboardButton("🔄 Refresh", callback_data=f"logs:view:{fk}"),
-            InlineKeyboardButton("🟢 Live 60s", callback_data=f"logs:live:{fk}"),
+            InlineKeyboardButton("🔄 Refresh", callback_data=self._encode_log_cb("view", fk)),
+            InlineKeyboardButton("🟢 Live 60s", callback_data=self._encode_log_cb("live", fk)),
             InlineKeyboardButton("📎 Full .txt", callback_data="logs:file"),
         ]
         return InlineKeyboardMarkup(
@@ -1192,7 +1317,7 @@ class StaSiTelegramBot:
     async def _send_log_file(self, chat_id: int) -> None:
         if not self._app:
             return
-        lines = self._read_raw_log_lines(max_scan_lines=3000)
+        lines = await asyncio.to_thread(self._read_raw_log_lines, 3000)
         content = ("\n".join(lines) + "\n").encode("utf-8") if lines else b"No log entries yet.\n"
         ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         buf = io.BytesIO(content)
@@ -1228,7 +1353,7 @@ class StaSiTelegramBot:
                 rem = max(0, int(round(deadline - time.monotonic())))
                 if rem <= 0:
                     break
-                text = self._format_logs_message(
+                text = await self._render_logs_message(
                     filter_key=filter_key, limit=limit, live_remaining_sec=rem
                 )
                 if text != last_rendered:
@@ -1247,7 +1372,7 @@ class StaSiTelegramBot:
                     except (NetworkError, TimedOut):
                         pass
 
-            final_text = self._format_logs_message(
+            final_text = await self._render_logs_message(
                 filter_key=filter_key, limit=limit, live_remaining_sec=0
             )
             try:
@@ -1299,7 +1424,7 @@ class StaSiTelegramBot:
 
         self._cancel_live_log_task(chat_id)
         if want_live:
-            text = self._format_logs_message(
+            text = await self._render_logs_message(
                 filter_key=filter_key, limit=min(limit, 25), live_remaining_sec=60
             )
             msg = await update.effective_message.reply_text(
@@ -1320,7 +1445,7 @@ class StaSiTelegramBot:
                 )
             return
 
-        text = self._format_logs_message(filter_key=filter_key, limit=limit)
+        text = await self._render_logs_message(filter_key=filter_key, limit=limit)
         await self._reply_tracked(
             update,
             text,
@@ -1329,33 +1454,58 @@ class StaSiTelegramBot:
             parse_mode=ParseMode.HTML,
         )
 
-    async def _safe_answer(self, query, text: Optional[str] = None, show_alert: bool = False) -> None:
-        """Answers a Telegram callback query with one retry on transient network drops, never aborting the action."""
+    def _query_key(self, query: Any) -> int | str:
+        qid = getattr(query, "id", None)
+        return qid if qid is not None else id(query)
+
+    def _mark_query_answered(self, query: Any) -> None:
+        key = self._query_key(query)
+        self._answered_queries[key] = None
+        self._answered_queries.move_to_end(key)
+        while len(self._answered_queries) > 256:
+            self._answered_queries.popitem(last=False)
+
+    async def _safe_answer(self, query, text: Optional[str] = None, show_alert: bool = False) -> bool:
+        """Answers a Telegram callback query at most once with one retry on transient network drops."""
+        if self._query_key(query) in self._answered_queries:
+            return False
         for attempt in range(2):
             try:
                 await query.answer(text=text, show_alert=show_alert)
-                return
+                self._mark_query_answered(query)
+                return True
             except (NetworkError, TimedOut) as exc:
                 if attempt == 0:
                     await asyncio.sleep(0.5)
                     continue
                 logger.warning("Transient error answering callback %r: %s", query.data, exc)
-                return
+                return False
             except Exception as exc:
+                self._mark_query_answered(query)
                 logger.debug("Ignoring callback answer error for %r: %s", query.data, exc)
-                return
+                return False
+        return False
+
+    async def _retry_telegram_call(
+        self,
+        fn: Callable[[], Awaitable[_T]],
+        attempts: int = 3,
+    ) -> _T:
+        """Retries a Telegram Bot API call on transient httpx/network drops."""
+        for attempt in range(attempts):
+            try:
+                return await fn()
+            except (NetworkError, TimedOut):
+                if attempt < attempts - 1:
+                    await asyncio.sleep(0.8 * (attempt + 1))
+                    continue
+                raise
+        raise AssertionError("unreachable")
 
     async def _send_message_retry(self, **kwargs):
         """Sends a Telegram message with automatic retry on transient httpx/network resets."""
         assert self._app is not None
-        for attempt in range(3):
-            try:
-                return await self._app.bot.send_message(**kwargs)
-            except (NetworkError, TimedOut):
-                if attempt < 2:
-                    await asyncio.sleep(0.8 * (attempt + 1))
-                    continue
-                raise
+        return await self._retry_telegram_call(lambda: self._app.bot.send_message(**kwargs))
 
     # ---- Callback Button Handler ----
 
@@ -1383,14 +1533,14 @@ class StaSiTelegramBot:
             if action == "sys" and len(parts) > 1:
                 await self._safe_answer(query)
                 if parts[1] == "status":
-                    await self._edit_or_send(query, self._build_status_text(), self._main_menu_markup())
+                    await self._edit_or_send(query, await self._build_status_text(), self._main_menu_markup())
                 elif parts[1] == "help":
                     await self._edit_or_send(query, self._build_help_text(), self._main_menu_markup())
                 return
 
             if action == "logs" and len(parts) > 1:
                 sub = parts[1]
-                fk = parts[2] if len(parts) >= 3 else "all"
+                fk = self._decode_log_filter(parts[2] if len(parts) >= 3 else "all")
                 if sub == "file":
                     await self._safe_answer(query, "Uploading log file...")
                     await self._send_log_file(chat_id)
@@ -1399,13 +1549,13 @@ class StaSiTelegramBot:
                     await self._safe_answer(query, "Stopped live tail")
                     await self._edit_or_send(
                         query,
-                        self._format_logs_message(filter_key=fk, limit=30, live_remaining_sec=0),
+                        await self._render_logs_message(filter_key=fk, limit=30, live_remaining_sec=0),
                         self._logs_markup(fk, is_live=False),
                     )
                 elif sub == "live":
                     self._cancel_live_log_task(chat_id)
                     await self._safe_answer(query, "Starting 60s live log tail...")
-                    text = self._format_logs_message(filter_key=fk, limit=25, live_remaining_sec=60)
+                    text = await self._render_logs_message(filter_key=fk, limit=25, live_remaining_sec=60)
                     if query.message and query.message.text:
                         try:
                             await query.edit_message_text(
@@ -1441,7 +1591,7 @@ class StaSiTelegramBot:
                     await self._safe_answer(query)
                     await self._edit_or_send(
                         query,
-                        self._format_logs_message(filter_key=fk, limit=30),
+                        await self._render_logs_message(filter_key=fk, limit=30),
                         self._logs_markup(fk, is_live=False),
                     )
                 return
@@ -1459,7 +1609,9 @@ class StaSiTelegramBot:
                         return
                     self.set_auto_delete_hours(parsed)
                     if parsed > 0:
-                        asyncio.create_task(self.sweep_expired_messages(), name="autodelete-sweep-now")
+                        self._spawn_bg_task(
+                            self.sweep_expired_messages(), name="autodelete-sweep-now"
+                        )
                     await self._safe_answer(
                         query, f"Auto-delete: {format_auto_delete_label(parsed)}"
                     )
@@ -1487,7 +1639,7 @@ class StaSiTelegramBot:
                 elif sub == "snap":
                     await self._safe_answer(query, "Capturing snapshots...")
                     for cam in self.cameras.values():
-                        await self._send_snapshot(chat_id, cam, upload=False)
+                        await self._send_snapshot(chat_id, cam)
                 elif sub == "mute" and len(parts) == 3:
                     mins = int(parts[2])
                     for cam in self.cameras.values():
@@ -1513,10 +1665,13 @@ class StaSiTelegramBot:
                 )
             elif action == "snap":
                 await self._safe_answer(query, "Grabbing HD snapshot...")
-                await self._send_snapshot(chat_id, cam, upload=False)
+                await self._send_snapshot(chat_id, cam)
             elif action == "clip":
                 await self._safe_answer(query, f"Recording {self.config.recording.manual_clip_seconds}s clip...")
-                asyncio.create_task(self._record_and_send_manual_clip(chat_id, cam))
+                self._spawn_bg_task(
+                    self._record_and_send_manual_clip(chat_id, cam),
+                    name=f"manual-clip-{cam.id}",
+                )
             elif action == "step":
                 _, lbl, _ = self._cycle_step(chat_id)
                 await self._safe_answer(query, f"PTZ step: {lbl}")
@@ -1532,20 +1687,19 @@ class StaSiTelegramBot:
                 await self._send_snapshot(
                     chat_id,
                     cam,
-                    upload=False,
                     caption=f"🎮 <b>{html.escape(cam.name)}</b> — moved {direction.value}",
                     markup=self._camera_panel_markup(cam, chat_id),
                 )
             elif action == "presets":
-                await self._safe_answer(query, "Fetching presets...")
                 presets = await cam.list_presets()
                 if not presets:
                     await self._safe_answer(query, "No ONVIF presets found on this camera.", show_alert=True)
                     return
+                await self._safe_answer(query)
                 rows = [
                     [
                         InlineKeyboardButton(
-                            f"📍 {p.name}", callback_data=f"preset:{cam.id}:{p.token}"
+                            f"📍 {p.name}", callback_data=self._encode_preset_cb(cam.id, p.token)
                         )
                     ]
                     for p in presets[:8]
@@ -1557,14 +1711,16 @@ class StaSiTelegramBot:
                     InlineKeyboardMarkup(rows),
                 )
             elif action == "preset" and len(parts) == 3:
-                token = parts[2]
+                token = await self._resolve_preset_token(cam, parts[2])
+                if token is None:
+                    await self._safe_answer(query, "Preset expired. Please reopen Presets.", show_alert=True)
+                    return
                 await self._safe_answer(query, "Moving to preset...")
                 await cam.goto_preset(token)
                 await asyncio.sleep(1.5)
                 await self._send_snapshot(
                     chat_id,
                     cam,
-                    upload=False,
                     caption=f"📍 <b>{html.escape(cam.name)}</b> — preset moved",
                     markup=self._camera_panel_markup(cam, chat_id),
                 )
@@ -1608,7 +1764,7 @@ class StaSiTelegramBot:
                 )
             elif action == "rtsp" and len(parts) == 3:
                 new_tr = parts[2].lower()
-                if new_tr not in ("udp", "tcp", "proxy"):
+                if new_tr not in VALID_RTSP_TRANSPORTS:
                     await self._safe_answer(query, "Invalid transport", show_alert=True)
                     return
                 await self._safe_answer(query, f"Switching RTSP to {new_tr.upper()}...")
@@ -1620,7 +1776,34 @@ class StaSiTelegramBot:
                 await self._safe_answer(query, "Unsupported action")
         except Exception as exc:
             logger.exception("Error handling callback %r", query.data)
-            await self._safe_answer(query, f"Error: {str(exc)[:180]}", show_alert=True)
+            err_summary = str(exc)[:180]
+            if self._query_key(query) not in self._answered_queries:
+                await self._safe_answer(query, f"Error: {err_summary}", show_alert=True)
+                return
+            err_html = f"⚠️ Error: <code>{html.escape(err_summary)}</code>"
+            if query.message:
+                try:
+                    msg = await query.message.reply_text(err_html, parse_mode=ParseMode.HTML)
+                    if msg and query.message.chat_id:
+                        self._track_message(query.message.chat_id, msg.message_id, kind="error")
+                    return
+                except Exception:
+                    pass
+                if query.message.text:
+                    try:
+                        await query.edit_message_text(err_html, parse_mode=ParseMode.HTML)
+                        return
+                    except Exception:
+                        pass
+            if self._app:
+                try:
+                    msg = await self._send_message_retry(
+                        chat_id=chat_id, text=err_html, parse_mode=ParseMode.HTML
+                    )
+                    if msg:
+                        self._track_message(chat_id, msg.message_id, kind="error")
+                except Exception:
+                    pass
 
     async def _edit_or_send(
         self,
@@ -1650,7 +1833,6 @@ class StaSiTelegramBot:
         self,
         chat_id: int,
         cam: CameraWorker,
-        upload: bool = False,
         caption: Optional[str] = None,
         markup: Optional[InlineKeyboardMarkup] = None,
     ) -> None:
@@ -1661,40 +1843,24 @@ class StaSiTelegramBot:
                 f"📸 <b>{html.escape(cam.name)}</b> (<code>{html.escape(cam.short_id)}</code>) — "
                 f"{datetime.datetime.now().strftime('%H:%M:%S')}"
             )
-            msg = None
-            for attempt in range(3):
-                try:
-                    with snap_path.open("rb") as fh:
-                        msg = await self._app.bot.send_photo(
-                            chat_id=chat_id,
-                            photo=fh,
-                            caption=cap,
-                            reply_markup=markup,
-                            parse_mode=ParseMode.HTML,
-                        )
-                    break
-                except (NetworkError, TimedOut):
-                    if attempt < 2:
-                        await asyncio.sleep(0.8 * (attempt + 1))
-                        continue
-                    raise
+
+            async def _send_photo() -> Any:
+                with snap_path.open("rb") as fh:
+                    return await self._app.bot.send_photo(  # type: ignore[union-attr]
+                        chat_id=chat_id,
+                        photo=fh,
+                        caption=cap,
+                        reply_markup=markup,
+                        parse_mode=ParseMode.HTML,
+                    )
+
+            msg = await self._retry_telegram_call(_send_photo)
             assert msg is not None
             self._track_message(chat_id, msg.message_id, kind="snapshot")
-            if upload:
-                self.upload_queue.enqueue(
-                    local_path=snap_path,
-                    cam_id=cam.id,
-                    cam_name=cam.name,
-                    date_folder=datetime.datetime.now().strftime("%Y-%m-%d"),
-                    kind="manual_snapshot",
-                    notify_chat_id=chat_id,
-                    notify_message_id=msg.message_id,
-                )
-            else:
-                try:
-                    snap_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            try:
+                snap_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         except Exception as exc:
             logger.exception("[%s] Snapshot send failed", cam.id)
             err_msg = await self._send_message_retry(
@@ -1802,28 +1968,23 @@ class StaSiTelegramBot:
         caption = self._build_alert_caption(state)
         markup = self._build_alert_markup(state)
         for chat_id, msg_id in list(state.chat_messages.items()):
-            for attempt in range(3):
-                try:
-                    await self._app.bot.edit_message_caption(
-                        chat_id=chat_id,
-                        message_id=msg_id,
+            try:
+                await self._retry_telegram_call(
+                    lambda cid=chat_id, mid=msg_id: self._app.bot.edit_message_caption(  # type: ignore[union-attr]
+                        chat_id=cid,
+                        message_id=mid,
                         caption=caption,
                         reply_markup=markup,
                         parse_mode=ParseMode.HTML,
                     )
-                    break
-                except BadRequest as exc:
-                    if "not modified" not in str(exc).lower():
-                        logger.warning("Could not edit alert caption in chat %s: %s", chat_id, exc)
-                    break
-                except (NetworkError, TimedOut):
-                    if attempt < 2:
-                        await asyncio.sleep(0.8 * (attempt + 1))
-                        continue
-                    logger.warning("Transient network error updating alert caption in chat %s", chat_id)
-                except Exception:
-                    logger.exception("Failed updating alert caption in chat %s", chat_id)
-                    break
+                )
+            except BadRequest as exc:
+                if "not modified" not in str(exc).lower():
+                    logger.warning("Could not edit alert caption in chat %s: %s", chat_id, exc)
+            except (NetworkError, TimedOut):
+                logger.warning("Transient network error updating alert caption in chat %s", chat_id)
+            except Exception:
+                logger.exception("Failed updating alert caption in chat %s", chat_id)
 
     async def send_camera_health_alert(self, event: CameraHealthEvent) -> None:
         """Sends a Telegram notification when a camera goes offline, recovers, or hits repeated RTSP errors."""
@@ -1931,7 +2092,7 @@ class StaSiTelegramBot:
         )
 
         # Upgrade the message with the HD clip once recording finishes
-        asyncio.create_task(
+        self._spawn_bg_task(
             self._finalize_motion_clip(event, date_folder, state),
             name=f"finalize-clip-{event.cam_id}",
         )
@@ -1942,98 +2103,119 @@ class StaSiTelegramBot:
         date_folder: str,
         state: MergedAlertState,
     ) -> None:
-        clip_path = await event.clip_task
-        if clip_path is None or not clip_path.exists():
+        try:
+            clip_path = await event.clip_task
+            if clip_path is None or not clip_path.exists():
+                async with state.lock:
+                    state.status_note = (
+                        "☁️ <i>Still saved to Drive (clip failed)</i>"
+                        if state.snap_drive_url
+                        else "⚠️ <i>Clip capture failed</i>"
+                    )
+                    await self._refresh_alert_caption_locked(state)
+                return
+
+            size_mb = clip_path.stat().st_size / (1024 * 1024)
+            can_embed_video = (
+                self._app is not None
+                and self.config.telegram.send_clip_in_telegram
+                and size_mb <= self.config.telegram.max_telegram_video_mb
+            )
+            thumb_bytes = (
+                await asyncio.to_thread(_build_jpeg_thumbnail, event.snapshot_path)
+                if can_embed_video
+                else None
+            )
+
             async with state.lock:
-                state.status_note = (
-                    "☁️ <i>Still saved to Drive (clip failed)</i>"
-                    if state.snap_drive_url
-                    else "⚠️ <i>Clip capture failed</i>"
-                )
-                await self._refresh_alert_caption_locked(state)
-            return
+                if can_embed_video and self._app is not None:
+                    state.status_note = "☁️ <i>Uploading to Drive...</i>"
+                    caption = self._build_alert_caption(state)
+                    markup = self._build_alert_markup(state)
 
-        size_mb = clip_path.stat().st_size / (1024 * 1024)
-        can_embed_video = (
-            self._app is not None
-            and self.config.telegram.send_clip_in_telegram
-            and size_mb <= self.config.telegram.max_telegram_video_mb
-        )
-        thumb_bytes = (
-            await asyncio.to_thread(_build_jpeg_thumbnail, event.snapshot_path)
-            if can_embed_video
-            else None
-        )
-
-        async with state.lock:
-            if can_embed_video and self._app is not None:
-                state.status_note = "☁️ <i>Uploading to Drive...</i>"
-                caption = self._build_alert_caption(state)
-                markup = self._build_alert_markup(state)
-
-                for chat_id, msg_id in list(state.chat_messages.items()):
-                    try:
-                        with clip_path.open("rb") as fh:
-                            media = InputMediaVideo(
-                                media=fh,
-                                thumbnail=thumb_bytes,
-                                caption=caption,
-                                parse_mode=ParseMode.HTML,
-                                supports_streaming=True,
+                    for chat_id, msg_id in list(state.chat_messages.items()):
+                        try:
+                            with clip_path.open("rb") as fh:
+                                media = InputMediaVideo(
+                                    media=fh,
+                                    thumbnail=thumb_bytes,
+                                    caption=caption,
+                                    parse_mode=ParseMode.HTML,
+                                    supports_streaming=True,
+                                )
+                                await self._app.bot.edit_message_media(
+                                    chat_id=chat_id,
+                                    message_id=msg_id,
+                                    media=media,
+                                    reply_markup=markup,
+                                )
+                        except Exception:
+                            logger.exception(
+                                "Failed replacing alert photo with clip in chat %s; keeping photo",
+                                chat_id,
                             )
-                            await self._app.bot.edit_message_media(
-                                chat_id=chat_id,
-                                message_id=msg_id,
-                                media=media,
-                                reply_markup=markup,
-                            )
-                        state.has_video = True
-                    except Exception:
-                        logger.exception(
-                            "Failed replacing alert photo with clip in chat %s; keeping photo",
-                            chat_id,
-                        )
-            else:
-                state.status_note = f"☁️ <i>Uploading {size_mb:.1f} MB clip to Drive...</i>"
-                await self._refresh_alert_caption_locked(state)
+                else:
+                    state.status_note = f"☁️ <i>Uploading {size_mb:.1f} MB clip to Drive...</i>"
+                    await self._refresh_alert_caption_locked(state)
 
-        self.upload_queue.enqueue(
-            local_path=clip_path,
-            cam_id=event.cam_id,
-            cam_name=event.cam_name,
-            date_folder=date_folder,
-            kind="motion_clip",
-            event_key=state.event_key,
-        )
+            self.upload_queue.enqueue(
+                local_path=clip_path,
+                cam_id=event.cam_id,
+                cam_name=event.cam_name,
+                date_folder=date_folder,
+                kind="motion_clip",
+                event_key=state.event_key,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[%s] Failed finalizing motion clip", event.cam_id)
+            try:
+                async with state.lock:
+                    state.status_note = (
+                        "☁️ <i>Still saved to Drive (clip failed)</i>"
+                        if state.snap_drive_url
+                        else "⚠️ <i>Clip capture failed</i>"
+                    )
+                    await self._refresh_alert_caption_locked(state)
+            except Exception:
+                logger.debug("[%s] Could not update alert caption after clip failure", event.cam_id)
 
     async def on_upload_complete(self, job: UploadJob) -> None:
-        """Silently attaches Google Drive links into the existing Telegram message (no extra dings)."""
-        if not self._app or not job.web_link:
+        """Silently attaches Google Drive links or updates local save status in the existing Telegram message."""
+        if not self._app:
             return
 
         # 1. Motion alert snapshot or clip -> update merged single alert message in-place
         if job.event_key and job.event_key in self._alerts:
             state = self._alerts[job.event_key]
             async with state.lock:
-                if job.kind == "motion_snapshot":
-                    state.snap_drive_url = job.web_link
-                    if state.clip_drive_url:
+                if job.web_link:
+                    if job.kind == "motion_snapshot":
+                        state.snap_drive_url = job.web_link
+                        if state.clip_drive_url:
+                            state.status_note = "☁️ <i>Saved to Google Drive</i>"
+                    elif job.kind == "motion_clip":
+                        state.clip_drive_url = job.web_link
                         state.status_note = "☁️ <i>Saved to Google Drive</i>"
+                    await self._refresh_alert_caption_locked(state)
                 elif job.kind == "motion_clip":
-                    state.clip_drive_url = job.web_link
-                    state.status_note = "☁️ <i>Saved to Google Drive</i>"
-                await self._refresh_alert_caption_locked(state)
+                    state.status_note = "💾 <i>Saved locally</i>"
+                    await self._refresh_alert_caption_locked(state)
             return
 
-        # 2. Manual clip / snapshot -> edit existing message in place instead of sending a new message
+        # 2. Manual clip -> edit existing message in place instead of sending a new message
         if "clip" not in job.kind:
             return
 
-        markup = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("☁️ Open in Google Drive", url=job.web_link)]]
+        markup = (
+            InlineKeyboardMarkup([[InlineKeyboardButton("☁️ Open in Google Drive", url=job.web_link)]])
+            if job.web_link
+            else None
         )
+        status_line = "☁️ <i>Saved to Google Drive</i>" if job.web_link else "💾 <i>Saved locally</i>"
         if job.notify_chat_id and job.notify_message_id:
-            new_cap = f"🎥 <b>{html.escape(job.cam_name)}</b> — Manual clip\n☁️ <i>Saved to Google Drive</i>"
+            new_cap = f"🎥 <b>{html.escape(job.cam_name)}</b> — Manual clip\n{status_line}"
             try:
                 if job.kind == "manual_clip_text":
                     await self._app.bot.edit_message_text(
@@ -2055,6 +2237,9 @@ class StaSiTelegramBot:
             except Exception:
                 logger.warning("Could not edit manual clip message #%s in place", job.notify_message_id)
 
+        if not job.web_link:
+            return
+
         # Silent fallback only if original message was restarted/uneditable
         targets = (
             [job.notify_chat_id]
@@ -2063,7 +2248,7 @@ class StaSiTelegramBot:
         )
         for chat_id in targets:
             try:
-                await self._app.bot.send_message(
+                msg = await self._app.bot.send_message(
                     chat_id=chat_id,
                     text=f"☁️ Uploaded <b>{html.escape(job.cam_name)}</b> clip (<code>{html.escape(job.local_path.name)}</code>)",
                     reply_markup=markup,
@@ -2071,6 +2256,8 @@ class StaSiTelegramBot:
                     disable_notification=True,
                     parse_mode=ParseMode.HTML,
                 )
+                if msg:
+                    self._track_message(chat_id, msg.message_id, kind="upload_link")
             except Exception:
                 logger.exception("Failed sending Drive link notification to chat %s", chat_id)
 
@@ -2189,9 +2376,14 @@ class StaSiTelegramBot:
 
     async def stop(self) -> None:
         self._retention_stop.set()
-        for task in list(self._live_log_tasks.values()):
-            task.cancel()
+        live_tasks = [t for t in self._live_log_tasks.values() if not t.done()]
         self._live_log_tasks.clear()
+        bg_tasks = [t for t in self._bg_tasks if not t.done()]
+        for task in (*live_tasks, *bg_tasks):
+            task.cancel()
+        if live_tasks or bg_tasks:
+            await asyncio.gather(*live_tasks, *bg_tasks, return_exceptions=True)
+        self._bg_tasks.clear()
         if self._startup_task:
             self._startup_task.cancel()
             try:

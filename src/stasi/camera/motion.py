@@ -192,34 +192,6 @@ class MotionStreamRunner:
     def set_sensitivity(self, sensitivity: Sensitivity) -> None:
         self.detector.sensitivity = sensitivity
 
-    async def set_rtsp_transport(self, transport: str) -> None:
-        mode = transport.strip().lower()
-        if mode not in ("udp", "tcp", "proxy"):
-            raise ValueError(f"Unsupported RTSP transport: {transport!r} (expected 'udp', 'tcp', or 'proxy')")
-        if mode == self.rtsp_transport:
-            return
-        logger.info("[%s] Switching motion RTSP transport: %s -> %s", self.cam_id, self.rtsp_transport, mode)
-        was_running = self._task is not None and not self._task.done()
-        self.rtsp_transport = mode
-        if was_running:
-            await self.stop()
-            self.start()
-
-    async def reconfigure_endpoint(self, rtsp_url: str, transport: str) -> None:
-        mode = transport.strip().lower()
-        if mode not in ("udp", "tcp", "proxy"):
-            raise ValueError(f"Unsupported RTSP transport: {transport!r}")
-        was_running = self._task is not None and not self._task.done()
-        if was_running:
-            await self.stop()
-        self.rtsp_url = rtsp_url
-        self.rtsp_transport = mode
-        if was_running:
-            self.start()
-
-    def reset_background(self) -> None:
-        self.detector.reset()
-
     def suppress_for(self, seconds: float) -> None:
         """Pause detection and continuously re-seed background until `seconds` from now."""
         self._suppress_until_ts = time.time() + max(0.0, seconds)

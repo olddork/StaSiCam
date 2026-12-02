@@ -18,7 +18,12 @@ from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 from stasi.camera.mediamtx import MediaMTXClient
-from stasi.config import CameraConfig, RecordingMode, RecordingSettings
+from stasi.config import (
+    VALID_RTSP_TRANSPORTS,
+    CameraConfig,
+    RecordingMode,
+    RecordingSettings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,8 +78,8 @@ def build_rtsp_input_args(transport: str = "udp", timeout_us: str = RTSP_SOCKET_
 
 async def stop_ffmpeg_process(proc: Optional[asyncio.subprocess.Process], timeout: float = 3.0) -> None:
     """
-    Stops an ffmpeg subprocess cleanly via SIGINT first so it sends RTSP TEARDOWN
-    and frees the camera's session slot immediately, escalating only if needed.
+    Stops an ffmpeg subprocess cleanly via a single SIGINT first so it writes the MP4 trailer
+    and sends RTSP TEARDOWN immediately, escalating only if needed.
     """
     if not proc:
         return
@@ -111,14 +116,6 @@ async def stop_ffmpeg_process(proc: Optional[asyncio.subprocess.Process], timeou
             await proc.wait()
         except Exception:
             pass
-
-
-async def _stop_ffmpeg_gracefully(proc: Optional[asyncio.subprocess.Process], timeout: float = 10.0) -> None:
-    """
-    Stops a live ffmpeg recording cleanly using a SINGLE SIGINT (never combining stdin 'q' + SIGINT,
-    which triggers 'Immediate exit requested' in ffmpeg and skips MP4 trailer / RTSP TEARDOWN).
-    """
-    await stop_ffmpeg_process(proc, timeout=timeout)
 
 
 def _is_valid_mp4(path: Path) -> bool:
@@ -334,22 +331,9 @@ class CameraRecorder:
         logger.info("[%s] Switching recording mode: %s -> %s", self.cam.id, self._mode.value, mode.value)
         await self.start(mode)
 
-    async def set_rtsp_transport(self, transport: str) -> None:
-        mode = transport.strip().lower()
-        if mode not in ("udp", "tcp", "proxy"):
-            raise ValueError(f"Unsupported RTSP transport: {transport!r} (expected 'udp', 'tcp', or 'proxy')")
-        if mode == self.rtsp_transport:
-            return
-        logger.info("[%s] Switching recorder RTSP transport: %s -> %s", self.cam.id, self.rtsp_transport, mode)
-        self.rtsp_transport = mode
-        if self._mode in (RecordingMode.PRE_POST, RecordingMode.CONTINUOUS) and (
-            self._bg_task is not None and not self._bg_task.done()
-        ):
-            await self.start(self._mode)
-
     async def reconfigure_endpoint(self, main_rtsp: str, sub_rtsp: str, transport: str) -> None:
         mode = transport.strip().lower()
-        if mode not in ("udp", "tcp", "proxy"):
+        if mode not in VALID_RTSP_TRANSPORTS:
             raise ValueError(f"Unsupported RTSP transport: {transport!r}")
         was_running = self._mode in (RecordingMode.PRE_POST, RecordingMode.CONTINUOUS) and (
             self._bg_task is not None and not self._bg_task.done()
@@ -365,14 +349,11 @@ class CameraRecorder:
         async with self._mode_lock:
             await self._stop_background_locked()
 
-    async def _terminate_proc(self, proc: Optional[asyncio.subprocess.Process]) -> None:
-        await stop_ffmpeg_process(proc, timeout=3.0)
-
     async def _stop_background_locked(self, prev_mode: Optional[RecordingMode] = None) -> None:
         effective_mode = self._mode if prev_mode is None else prev_mode
         was_continuous = effective_mode == RecordingMode.CONTINUOUS
         self._stop_bg.set()
-        await self._terminate_proc(self._bg_proc)
+        await stop_ffmpeg_process(self._bg_proc, timeout=3.0)
         self._bg_proc = None
         if self._bg_task:
             self._bg_task.cancel()
@@ -582,7 +563,7 @@ class CameraRecorder:
                             self.rtsp_transport,
                         )
                         self._notify_error(stall_msg)
-                        await self._terminate_proc(self._bg_proc)
+                        await stop_ffmpeg_process(self._bg_proc, timeout=3.0)
                         break
 
                     if mode == RecordingMode.CONTINUOUS:
@@ -605,12 +586,9 @@ class CameraRecorder:
                 if not self._stop_bg.is_set() and not stalled:
                     err_txt = redact_credentials(stderr_bytes.decode("utf-8", errors="replace").strip())
                     benign_err = _is_benign_decode_stderr(err_txt)
-                    if err_txt and not (rc_val := self._bg_proc.returncode) == 0:
+                    rc_val = self._bg_proc.returncode
+                    if err_txt and (rc_val != 0 or not benign_err):
                         self.last_error = err_txt[-240:]
-                    else:
-                        rc_val = self._bg_proc.returncode
-                        if err_txt and not benign_err:
-                            self.last_error = err_txt[-240:]
                     if rc_val == 0 and ran_for >= 45.0 and benign_err:
                         self._bg_refresh_timestamps.append(now_end)
                         cutoff_1h = now_end - 3600.0
@@ -660,7 +638,7 @@ class CameraRecorder:
                 logger.warning("[%s] Background recorder error: %s", self.cam.id, safe_exc)
                 self._notify_error(safe_exc)
             finally:
-                await self._terminate_proc(self._bg_proc)
+                await stop_ffmpeg_process(self._bg_proc, timeout=3.0)
                 self._bg_proc = None
 
             if not self._stop_bg.is_set():
@@ -868,6 +846,70 @@ class CameraRecorder:
 
         raise RuntimeError(f"[{self.cam.id}] Snapshot failed: {redact_credentials(last_err)}")
 
+    async def _wait_direct_rtsp_cooldown(self) -> None:
+        """Let LIVE555 finish freeing Slot 2 if a direct RTSP session closed <1.5s ago."""
+        if self.rtsp_transport != "proxy" and self._last_direct_rtsp_close_ts > 0.0:
+            since_close = time.monotonic() - self._last_direct_rtsp_close_ts
+            if 0.0 <= since_close < 1.5:
+                await asyncio.sleep(1.5 - since_close)
+
+    async def _wait_dynamic_clip(
+        self,
+        proc: asyncio.subprocess.Process,
+        clip_start_ts: float,
+        tail_dur: int,
+        max_dur: int,
+        last_motion_ts_fn: Callable[[], float],
+    ) -> tuple[int, str, bool]:
+        """Polls a running ffmpeg clip process until motion goes quiet or max_dur elapses."""
+        stopped_dynamically = False
+        try:
+            hard_stop_ts = clip_start_ts + max_dur
+            safety_deadline_ts = hard_stop_ts + 20.0
+            while proc.returncode is None:
+                now = time.time()
+                if now >= safety_deadline_ts:
+                    await stop_ffmpeg_process(proc, timeout=2.5)
+                    return -1, f"ffmpeg clip timed out after {max_dur + 20.0:.1f}s", False
+                latest_motion = max(clip_start_ts, last_motion_ts_fn())
+                quiet_target_ts = min(
+                    hard_stop_ts,
+                    max(clip_start_ts + tail_dur, latest_motion + tail_dur),
+                )
+                if now >= quiet_target_ts:
+                    stopped_dynamically = True
+                    await stop_ffmpeg_process(proc, timeout=10.0)
+                    break
+                wait_sec = min(0.5, max(0.05, quiet_target_ts - now))
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=wait_sec)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+
+            stderr_bytes = b""
+            if proc.stderr is not None:
+                try:
+                    stderr_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=2.0)
+                except Exception:
+                    pass
+            rc = 0 if proc.returncode == 0 else (proc.returncode if proc.returncode is not None else -1)
+            err = redact_credentials(stderr_bytes.decode("utf-8", errors="replace").strip())
+            return rc, err, stopped_dynamically
+        except asyncio.CancelledError:
+            await stop_ffmpeg_process(proc, timeout=2.5)
+            raise
+
+    def _flag_truncated_clip(self, clip_path: Path, elapsed: float, expected_seconds: int) -> None:
+        self.last_clip_truncated = True
+        trunc_msg = (
+            f"Motion clip cut short by camera stream EOF after {elapsed:.1f}s "
+            f"(expected >={expected_seconds}s, transport={self.rtsp_transport})"
+        )
+        self.last_error = trunc_msg
+        logger.warning("[%s] %s -> %s", self.cam.id, trunc_msg, clip_path.name)
+        self._notify_error(trunc_msg)
+
     async def start_post_only_event(
         self,
         snap_path: Path,
@@ -880,7 +922,7 @@ class CameraRecorder:
         Captures BOTH the instant HD JPEG snapshot and the post-motion MP4 clip over ONE single
         RTSP connection (`ffmpeg` dual-output). When `last_motion_ts_fn` is supplied, keeps
         recording until `duration_seconds` of quiet after the latest motion (up to
-        `max_duration_seconds`) and stops `ffmpeg` cleanly via `'q'` on stdin.
+        `max_duration_seconds`) and stops `ffmpeg` cleanly via SIGINT.
         """
         tail_dur = self.settings.post_seconds if duration_seconds is None else duration_seconds
         use_dynamic_stop = last_motion_ts_fn is not None
@@ -892,10 +934,7 @@ class CameraRecorder:
         if self.rtsp_transport == "proxy":
             max_dur = min(max_dur, PROXY_ON_DEMAND_TCP_MAX_CLIP_SECONDS)
 
-        if self.rtsp_transport != "proxy" and self._last_direct_rtsp_close_ts > 0.0:
-            since_close = time.monotonic() - self._last_direct_rtsp_close_ts
-            if 0.0 <= since_close < 1.5:
-                await asyncio.sleep(1.5 - since_close)
+        await self._wait_direct_rtsp_cooldown()
         await self._wait_proxy_ready_for_capture("main", max_wait=6.0)
 
         snap_path.parent.mkdir(parents=True, exist_ok=True)
@@ -977,7 +1016,7 @@ class CameraRecorder:
         if not snap_ready:
             err_txt = ""
             if proc.returncode is None:
-                await _stop_ffmpeg_gracefully(proc, timeout=2.5)
+                await stop_ffmpeg_process(proc, timeout=2.5)
                 err_txt = "ffmpeg timed out after 12.0s waiting for initial keyframe"
             elif proc.stderr:
                 try:
@@ -1002,38 +1041,9 @@ class CameraRecorder:
             stopped_dynamically = False
             try:
                 if last_motion_ts_fn is not None:
-                    hard_stop_ts = clip_start_ts + max_dur
-                    safety_deadline_ts = hard_stop_ts + 20.0
-                    while proc.returncode is None:
-                        now = time.time()
-                        if now >= safety_deadline_ts:
-                            await stop_ffmpeg_process(proc, timeout=2.5)
-                            return_err = f"ffmpeg clip timed out after {max_dur + 20.0:.1f}s"
-                            raise RuntimeError(f"[{self.cam.id}] Direct clip recording failed: {return_err}")
-                        latest_motion = max(clip_start_ts, last_motion_ts_fn())
-                        quiet_target_ts = min(
-                            hard_stop_ts,
-                            max(clip_start_ts + tail_dur, latest_motion + tail_dur),
-                        )
-                        if now >= quiet_target_ts:
-                            stopped_dynamically = True
-                            await _stop_ffmpeg_gracefully(proc, timeout=10.0)
-                            break
-                        wait_sec = min(0.5, max(0.05, quiet_target_ts - now))
-                        try:
-                            await asyncio.wait_for(proc.wait(), timeout=wait_sec)
-                            break
-                        except asyncio.TimeoutError:
-                            pass
-
-                    stderr_bytes = b""
-                    if proc.stderr is not None:
-                        try:
-                            stderr_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=2.0)
-                        except Exception:
-                            pass
-                    rc = 0 if proc.returncode == 0 else (proc.returncode if proc.returncode is not None else -1)
-                    err = redact_credentials(stderr_bytes.decode("utf-8", errors="replace").strip())
+                    rc, err, stopped_dynamically = await self._wait_dynamic_clip(
+                        proc, clip_start_ts, tail_dur, max_dur, last_motion_ts_fn
+                    )
                 else:
                     _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=max_dur + 20.0)
                     rc = proc.returncode or 0
@@ -1043,7 +1053,7 @@ class CameraRecorder:
                 rc = -1
                 err = f"ffmpeg clip timed out after {max_dur + 20.0:.1f}s"
             except asyncio.CancelledError:
-                await _stop_ffmpeg_gracefully(proc, timeout=2.5)
+                await stop_ffmpeg_process(proc, timeout=2.5)
                 raise
             finally:
                 self._last_direct_rtsp_close_ts = time.monotonic()
@@ -1063,14 +1073,7 @@ class CameraRecorder:
                         raise RuntimeError(
                             f"[{self.cam.id}] Direct clip recording failed: premature stream EOF after {elapsed:.1f}s"
                         )
-                    self.last_clip_truncated = True
-                    trunc_msg = (
-                        f"Motion clip cut short by camera stream EOF after {elapsed:.1f}s "
-                        f"(expected >={tail_dur}s, transport={self.rtsp_transport})"
-                    )
-                    self.last_error = trunc_msg
-                    logger.warning("[%s] %s -> %s", self.cam.id, trunc_msg, clip_path.name)
-                    self._notify_error(trunc_msg)
+                    self._flag_truncated_clip(clip_path, elapsed, tail_dur)
                 else:
                     logger.info(
                         "[%s] Motion clip finalized (%.1fs, post_only -> %s)",
@@ -1094,11 +1097,8 @@ class CameraRecorder:
     ) -> Path:
         """Record an HD MP4 clip directly via -c:v copy (zero video re-encoding)."""
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        # If a direct RTSP session (e.g. cold-ring snapshot) just closed <1.5s ago, let LIVE555 finish freeing Slot 2
-        if self.rtsp_transport != "proxy" and self._last_direct_rtsp_close_ts > 0.0:
-            since_close = time.monotonic() - self._last_direct_rtsp_close_ts
-            if 0.0 <= since_close < 1.5:
-                await asyncio.sleep(1.5 - since_close)
+        self.last_clip_truncated = False
+        await self._wait_direct_rtsp_cooldown()
         urls = [self.main_rtsp]
         if self.sub_rtsp != self.main_rtsp:
             urls.append(self.sub_rtsp)
@@ -1146,61 +1146,39 @@ class CameraRecorder:
                 "-y",
                 str(output_path),
             ]
+            clip_start_ts = time.time()
+            stopped_dynamically = False
             if not use_dynamic_stop:
                 rc, err = await _run_ffmpeg(cmd, timeout=max_dur + 20.0)
                 self._last_direct_rtsp_close_ts = time.monotonic()
-                if rc == 0 and output_path.exists() and output_path.stat().st_size > 1024:
-                    return output_path
             else:
-                clip_start_ts = time.time()
+                assert last_motion_ts_fn is not None
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                stopped_dynamically = False
                 try:
-                    hard_stop_ts = clip_start_ts + max_dur
-                    safety_deadline_ts = hard_stop_ts + 20.0
-                    while proc.returncode is None:
-                        now = time.time()
-                        if now >= safety_deadline_ts:
-                            await stop_ffmpeg_process(proc, timeout=2.5)
-                            break
-                        assert last_motion_ts_fn is not None
-                        latest_motion = max(clip_start_ts, last_motion_ts_fn())
-                        quiet_target_ts = min(
-                            hard_stop_ts,
-                            max(clip_start_ts + duration_seconds, latest_motion + duration_seconds),
-                        )
-                        if now >= quiet_target_ts:
-                            stopped_dynamically = True
-                            await _stop_ffmpeg_gracefully(proc, timeout=10.0)
-                            break
-                        wait_sec = min(0.5, max(0.05, quiet_target_ts - now))
-                        try:
-                            await asyncio.wait_for(proc.wait(), timeout=wait_sec)
-                            break
-                        except asyncio.TimeoutError:
-                            pass
-                    stderr_bytes = b""
-                    if proc.stderr is not None:
-                        try:
-                            stderr_bytes = await asyncio.wait_for(proc.stderr.read(), timeout=2.0)
-                        except Exception:
-                            pass
-                    rc = 0 if proc.returncode == 0 else (proc.returncode if proc.returncode is not None else -1)
-                    err = redact_credentials(stderr_bytes.decode("utf-8", errors="replace").strip())
-                except asyncio.CancelledError:
-                    await _stop_ffmpeg_gracefully(proc, timeout=2.5)
-                    raise
+                    rc, err, stopped_dynamically = await self._wait_dynamic_clip(
+                        proc, clip_start_ts, duration_seconds, max_dur, last_motion_ts_fn
+                    )
                 finally:
                     self._last_direct_rtsp_close_ts = time.monotonic()
 
-                if (rc == 0 and output_path.exists() and output_path.stat().st_size > 1024) or (
-                    stopped_dynamically and rc in (0, 255, -2) and _is_valid_mp4(output_path)
-                ):
+            clip_ok = (rc == 0 and output_path.exists() and output_path.stat().st_size > 1024) or (
+                stopped_dynamically and rc in (0, 255, -2) and _is_valid_mp4(output_path)
+            )
+            if clip_ok:
+                elapsed = max(0.0, time.time() - clip_start_ts)
+                expected_min = min(float(duration_seconds), float(max_dur)) * 0.8
+                if not stopped_dynamically and elapsed < expected_min:
+                    if not _is_valid_mp4(output_path):
+                        err = f"premature stream EOF after {elapsed:.1f}s"
+                    else:
+                        self._flag_truncated_clip(output_path, elapsed, duration_seconds)
+                        return output_path
+                else:
                     return output_path
 
             last_err = err
@@ -1228,22 +1206,18 @@ class CameraRecorder:
     ) -> Path:
         """Record a motion event clip according to the active recording mode."""
         if self._mode in (RecordingMode.PRE_POST, RecordingMode.CONTINUOUS):
-            clip = (
-                await self._capture_pre_post_clip(output_path, last_motion_ts_fn=last_motion_ts_fn)
-                if last_motion_ts_fn is not None
-                else await self._capture_pre_post_clip(output_path)
+            clip = await self._capture_pre_post_clip(
+                output_path, last_motion_ts_fn=last_motion_ts_fn
             )
             if clip is not None:
                 return clip
             logger.info("[%s] Ring buffer not warm/live; falling back to direct post-clip", self.cam.id)
 
-        if last_motion_ts_fn is not None:
-            return await self.record_direct_clip(
-                output_path,
-                self.settings.post_seconds,
-                last_motion_ts_fn=last_motion_ts_fn,
-            )
-        return await self.record_direct_clip(output_path, self.settings.post_seconds)
+        return await self.record_direct_clip(
+            output_path,
+            self.settings.post_seconds,
+            last_motion_ts_fn=last_motion_ts_fn,
+        )
 
     def _select_pre_segments(
         self,
@@ -1406,12 +1380,8 @@ class CameraRecorder:
                 )
                 return None
 
-            concat_ok = (
-                await self._concat_ts_files(
-                    copied_files, output_path, max_duration_seconds=trim_duration_seconds
-                )
-                if trim_duration_seconds is not None
-                else await self._concat_ts_files(copied_files, output_path)
+            concat_ok = await self._concat_ts_files(
+                copied_files, output_path, max_duration_seconds=trim_duration_seconds
             )
             if concat_ok:
                 logger.info(

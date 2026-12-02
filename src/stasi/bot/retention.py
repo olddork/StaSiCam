@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
-ALLOWED_AUTO_DELETE_HOURS: tuple[int, ...] = (0, 24, 48)
+from stasi.config import ALLOWED_AUTO_DELETE_HOURS
 
 # Telegram's Bot API refuses deleteMessage once a message reaches 48h old.
 # Run the "48h" cleanup 15 minutes early so deletions reliably succeed.
@@ -61,13 +62,15 @@ class MessageRetentionStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with contextlib.closing(sqlite3.connect(self.db_path, timeout=15.0)) as conn:
+            with conn:
+                yield conn
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS bot_messages (

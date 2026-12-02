@@ -67,10 +67,10 @@ async def test_ring_falls_back_if_no_post_segments_arrive(tmp_path: Path) -> Non
     # Speed up post deadline in test by monkeypatching sleep & time progression
     direct_called: list[int] = []
 
-    async def fake_capture_pre_post(_out: Path):
+    async def fake_capture_pre_post(_out: Path, **_kwargs):
         return None
 
-    async def fake_direct(out: Path, dur: int) -> Path:
+    async def fake_direct(out: Path, dur: int, **_kwargs) -> Path:
         direct_called.append(dur)
         out.write_bytes(b"y" * 2048)
         return out
@@ -106,7 +106,7 @@ async def test_live_pre_post_concatenates_pre_and_post_segments(tmp_path: Path) 
 
     concatenated_names: list[str] = []
 
-    async def fake_concat(ts_files: list[Path], output_path: Path) -> bool:
+    async def fake_concat(ts_files: list[Path], output_path: Path, **_kwargs) -> bool:
         concatenated_names.extend(p.name for p in ts_files)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(b"z" * 4096)
@@ -361,7 +361,7 @@ async def test_pre_post_dynamic_motion_extends_ring_collection(tmp_path: Path) -
 
     concatenated_count = 0
 
-    async def fake_concat(ts_files: list[Path], output_path: Path) -> bool:
+    async def fake_concat(ts_files: list[Path], output_path: Path, **_kwargs) -> bool:
         nonlocal concatenated_count
         concatenated_count = len(ts_files)
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1152,3 +1152,72 @@ async def test_credentials_are_redacted_in_recorder_and_worker_errors(tmp_path: 
 
     assert "SuperSecret99" not in str(exc_info.value)
     assert "rtsp://***:***@192.168.1.50:554/live/ch00_0" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_record_direct_clip_resets_truncated_and_flags_premature_eof(tmp_path: Path) -> None:
+    errors: list[str] = []
+    cam = CameraConfig(
+        id="cam1",
+        short_id="wg",
+        name="Wintergarten",
+        main_rtsp="rtsp://127.0.0.1/main",
+        sub_rtsp="rtsp://127.0.0.1/sub",
+    )
+    rec = CameraRecorder(
+        cam=cam,
+        rec_settings=RecordingSettings(default_mode=RecordingMode.POST_ONLY, post_seconds=10, max_clip_seconds=60),
+        ffmpeg_bin="ffmpeg",
+        ram_dir=tmp_path / "ram",
+        continuous_dir=tmp_path / "cont",
+        on_error=errors.append,
+    )
+    clock = [4000.0]
+
+    class PrematureDirectProc:
+        def __init__(self, out_clip: Path) -> None:
+            self.returncode: int | None = None
+            self.stderr = asyncio.StreamReader()
+            self._out_clip = out_clip
+
+        async def wait(self) -> int:
+            clock[0] += 0.4
+            self._out_clip.write_bytes(b"\x00\x00\x00\x18ftypmp42moov" + (b"X" * 2048))
+            self.returncode = 0
+            self.stderr.feed_eof()
+            return 0
+
+    async def fake_exec(*cmd: str, **_kwargs) -> PrematureDirectProc:
+        return PrematureDirectProc(Path(cmd[-1]))
+
+    clip1 = tmp_path / "direct_short.mp4"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("stasi.camera.recorder.asyncio.create_subprocess_exec", fake_exec)
+        mp.setattr("stasi.camera.recorder.time.time", lambda: clock[0])
+        out1 = await rec.record_direct_clip(
+            clip1,
+            duration_seconds=10,
+            max_duration_seconds=60,
+            last_motion_ts_fn=lambda: 4000.0,
+        )
+
+    assert out1 == clip1
+    assert rec.last_clip_truncated is True
+    assert len(errors) == 1
+    assert "cut short" in errors[0]
+
+    # Subsequent healthy fixed-duration clip resets last_clip_truncated back to False
+    async def fake_run_ffmpeg_ok(cmd: list[str], timeout: float) -> tuple[int, str]:
+        clock[0] += 10.0
+        out = Path(cmd[-1])
+        out.write_bytes(b"\x00\x00\x00\x18ftypmp42moov" + (b"Y" * 2048))
+        return 0, ""
+
+    clip2 = tmp_path / "direct_ok.mp4"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("stasi.camera.recorder._run_ffmpeg", fake_run_ffmpeg_ok)
+        mp.setattr("stasi.camera.recorder.time.time", lambda: clock[0])
+        out2 = await rec.record_direct_clip(clip2, duration_seconds=10)
+
+    assert out2 == clip2
+    assert rec.last_clip_truncated is False

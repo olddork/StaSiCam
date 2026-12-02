@@ -88,6 +88,7 @@ def _parse_chat_ids(raw: Any) -> list[int]:
 
 VALID_RTSP_TRANSPORTS = ("udp", "tcp", "proxy")
 VALID_AUDIO_FIXES = ("dedup_pcma_16k", "none", "mute")
+ALLOWED_AUTO_DELETE_HOURS: tuple[int, ...] = (0, 24, 48)
 RESERVED_SHORT_IDS: frozenset[str] = frozenset(
     {"all", "none", "help", "status", "menu", "logs", "live", "file", "err", "errors"}
 )
@@ -344,7 +345,7 @@ def load_config(
 
     tg_raw = raw_cfg.get("telegram") or {}
     raw_autodel = int(tg_raw.get("auto_delete_hours", 0) or 0)
-    if raw_autodel not in (0, 24, 48):
+    if raw_autodel not in ALLOWED_AUTO_DELETE_HOURS:
         raise ValueError(
             f"Unsupported telegram.auto_delete_hours: {raw_autodel!r} (expected 0, 24, or 48)"
         )

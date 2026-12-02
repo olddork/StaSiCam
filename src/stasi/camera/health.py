@@ -119,12 +119,6 @@ class CameraHealthMonitor:
         self._stop_event = asyncio.Event()
         self._task: Optional[asyncio.Task[None]] = None
 
-    def offline_duration_seconds(self, cam_id: str) -> Optional[float]:
-        st = self._states.get(cam_id)
-        if st is None or st.offline_since is None:
-            return None
-        return max(0.0, self._clock() - st.offline_since)
-
     def start(self) -> None:
         if not self.settings.enabled:
             logger.info("Camera health monitor disabled in config")
