@@ -15,6 +15,8 @@ from stasi.camera.mediamtx import MediaMTXClient
 from stasi.camera.motion import MotionResult, MotionStreamRunner
 from stasi.camera.recorder import CameraRecorder, redact_credentials
 from stasi.config import (
+    MIN_PTZ_SETTLE_SECONDS,
+    RESERVED_SHORT_IDS,
     VALID_RTSP_TRANSPORTS,
     CameraConfig,
     RecordingMode,
@@ -27,7 +29,6 @@ from stasi.ptz import PTZController, PTZDirection, PTZPreset, create_ptz_control
 
 logger = logging.getLogger(__name__)
 
-RESERVED_SHORT_IDS = {"all", "none", "help", "status", "menu", "logs", "live", "file", "err", "errors"}
 CLOCK_SYNC_INTERVAL_SECONDS = 86400.0
 CLOCK_DRIFT_THRESHOLD_SECONDS = 10.0
 
@@ -405,7 +406,7 @@ class CameraWorker:
         if not self.ptz.supported:
             raise RuntimeError(f"Camera {self.name} does not support PTZ.")
         # Suppress motion & keep re-seeding background until PTZ + RTSP latency settle
-        settle = max(6, self.cfg.motion.ptz_settle_seconds)
+        settle = max(MIN_PTZ_SETTLE_SECONDS, self.cfg.motion.ptz_settle_seconds)
         self._ptz_suppress_until_ts = time.time() + settle + 5.0
         self.motion_runner.suppress_for(settle + 5.0)
         try:
@@ -422,7 +423,7 @@ class CameraWorker:
     async def goto_preset(self, token: str) -> None:
         if not self.ptz.supported:
             raise RuntimeError(f"Camera {self.name} does not support PTZ.")
-        settle = max(7, self.cfg.motion.ptz_settle_seconds + 2)
+        settle = max(MIN_PTZ_SETTLE_SECONDS + 1, self.cfg.motion.ptz_settle_seconds + 2)
         self._ptz_suppress_until_ts = time.time() + settle + 5.0
         self.motion_runner.suppress_for(settle + 5.0)
         try:

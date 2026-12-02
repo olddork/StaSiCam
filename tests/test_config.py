@@ -1,10 +1,20 @@
 """Unit tests for config loading, env substitution, and persistent runtime state."""
 
+import logging
 from pathlib import Path
 
 import pytest
 
-from stasi.config import RecordingMode, RuntimeStateStore, Sensitivity, load_config
+from stasi.camera.worker import RESERVED_SHORT_IDS as WORKER_RESERVED_SHORT_IDS
+from stasi.config import (
+    MIN_PTZ_SETTLE_SECONDS,
+    RESERVED_SHORT_IDS,
+    RecordingMode,
+    RuntimeStateStore,
+    Sensitivity,
+    _derive_short_id,
+    load_config,
+)
 
 
 def test_load_example_configs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -92,3 +102,81 @@ def test_runtime_state_store_roundtrip(tmp_path: Path) -> None:
     assert cam_state["armed"] is False
     assert cam_state["recording_mode"] == "continuous"
     assert cam_state["sensitivity"] == "high"
+
+
+def test_load_config_handles_null_optional_sections(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text(
+        "app: null\n"
+        "health: null\n"
+        "telegram: null\n"
+        "recording: null\n"
+        "storage:\n"
+        "  gdrive: null\n"
+        "  spool: null\n",
+        encoding="utf-8",
+    )
+    (cfg_dir / "cameras.yaml").write_text("cameras: null\n", encoding="utf-8")
+
+    cfg = load_config(cfg_dir / "config.yaml", cfg_dir / "cameras.yaml", env_path=None)
+    assert cfg.cameras == []
+    assert cfg.app.rtsp_transport == "udp"
+    assert cfg.storage.backend == "gdrive"
+
+    (cfg_dir / "config.yaml").write_text("storage: null\n", encoding="utf-8")
+    (cfg_dir / "cameras.yaml").write_text(
+        "cameras:\n"
+        "  - id: cam1\n"
+        "    name: Patio\n"
+        "    main_rtsp: rtsp://127.0.0.1/0\n"
+        "    motion: null\n"
+        "    ptz: null\n",
+        encoding="utf-8",
+    )
+    cfg2 = load_config(cfg_dir / "config.yaml", cfg_dir / "cameras.yaml", env_path=None)
+    assert len(cfg2.cameras) == 1
+    assert cfg2.cameras[0].motion.ptz_settle_seconds == MIN_PTZ_SETTLE_SECONDS
+
+
+def test_runtime_state_store_renames_corrupt_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    state_file = tmp_path / "state.json"
+    state_file.write_text("{broken json", encoding="utf-8")
+
+    with caplog.at_level(logging.ERROR):
+        store = RuntimeStateStore(state_file)
+
+    assert store.get_camera_state("cam1") == {}
+    assert not state_file.exists()
+    bad_file = tmp_path / "state.json.bad"
+    assert bad_file.exists()
+    assert bad_file.read_text(encoding="utf-8") == "{broken json"
+    assert any("Corrupt state file" in r.message for r in caplog.records)
+
+    # Non-dict JSON should also be treated as corrupt
+    state_file.write_text("[1, 2, 3]", encoding="utf-8")
+    store2 = RuntimeStateStore(state_file)
+    assert store2.get_camera_state("cam1") == {}
+    assert bad_file.read_text(encoding="utf-8") == "[1, 2, 3]"
+
+
+def test_reserved_short_ids_unified_and_ptz_settle_minimum(tmp_path: Path) -> None:
+    assert WORKER_RESERVED_SHORT_IDS is RESERVED_SHORT_IDS
+    assert _derive_short_id("menu", "Menu Cam", "menu", set()) not in RESERVED_SHORT_IDS
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text("app:\n  data_dir: ./data\n", encoding="utf-8")
+    (cfg_dir / "cameras.yaml").write_text(
+        "cameras:\n"
+        "  - id: cam1\n"
+        "    name: Front\n"
+        "    main_rtsp: rtsp://127.0.0.1/0\n"
+        "    motion:\n"
+        "      ptz_settle_seconds: 2\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_dir / "config.yaml", cfg_dir / "cameras.yaml", env_path=None)
+    assert cfg.cameras[0].motion.ptz_settle_seconds == MIN_PTZ_SETTLE_SECONDS

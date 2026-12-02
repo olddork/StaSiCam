@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import mimetypes
+import os
 import threading
 from pathlib import Path
 from typing import Any, Optional
@@ -11,6 +12,7 @@ from typing import Any, Optional
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
 from stasi.config import GDriveSettings
@@ -66,6 +68,7 @@ class GoogleDriveStorage(StorageBackend):
             self._creds.refresh(Request())
             tmp = self.token_file.with_suffix(".tmp")
             tmp.write_text(self._creds.to_json(), encoding="utf-8")
+            os.chmod(tmp, 0o600)
             tmp.replace(self.token_file)
             self._service = None
 
@@ -150,35 +153,50 @@ class GoogleDriveStorage(StorageBackend):
     def upload_file(self, local_path: Path, folder_parts: list[str]) -> UploadResult:
         with self._lock:
             service = self._get_service()
-            parent_id = self._ensure_folder_path(service, folder_parts)
-
             mime_type, _ = mimetypes.guess_type(local_path.name)
             mime_type = mime_type or "application/octet-stream"
 
             file_size = local_path.stat().st_size
             use_resumable = file_size >= 4 * 1024 * 1024
-            media = MediaFileUpload(
-                str(local_path),
-                mimetype=mime_type,
-                resumable=use_resumable,
-                chunksize=5 * 1024 * 1024 if use_resumable else -1,
-            )
-            file_meta = {
-                "name": local_path.name,
-                "parents": [parent_id],
-            }
-            request = service.files().create(
-                body=file_meta,
-                media_body=media,
-                fields="id, webViewLink",
-            )
 
-            if use_resumable:
-                response = None
-                while response is None:
-                    _status, response = request.next_chunk()
-            else:
-                response = request.execute()
+            response = None
+            for attempt in range(2):
+                try:
+                    parent_id = self._ensure_folder_path(service, folder_parts)
+                    media = MediaFileUpload(
+                        str(local_path),
+                        mimetype=mime_type,
+                        resumable=use_resumable,
+                        chunksize=5 * 1024 * 1024 if use_resumable else -1,
+                    )
+                    file_meta = {
+                        "name": local_path.name,
+                        "parents": [parent_id],
+                    }
+                    request = service.files().create(
+                        body=file_meta,
+                        media_body=media,
+                        fields="id, webViewLink",
+                    )
+
+                    if use_resumable:
+                        response = None
+                        while response is None:
+                            _status, response = request.next_chunk(num_retries=5)
+                    else:
+                        response = request.execute()
+                    break
+                except HttpError as exc:
+                    status = getattr(exc, "status_code", None)
+                    if status is None:
+                        status = getattr(getattr(exc, "resp", None), "status", None)
+                    if attempt == 0 and status is not None and int(status) == 404:
+                        logger.warning(
+                            "Google Drive returned 404 (stale folder cache?); invalidating cache and retrying once"
+                        )
+                        self._folder_cache.clear()
+                        continue
+                    raise
 
             file_id = str(response["id"])
             web_link = response.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"

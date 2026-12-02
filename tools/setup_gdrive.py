@@ -23,6 +23,10 @@ from googleapiclient.discovery import build
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 
+def _escape_query(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Authorize StaSi with Google Drive API")
     parser.add_argument(
@@ -72,7 +76,7 @@ def main() -> int:
 
     q = (
         "mimeType = 'application/vnd.google-apps.folder' "
-        f"and name = '{args.folder_name}' and 'root' in parents and trashed = false"
+        f"and name = '{_escape_query(args.folder_name)}' and 'root' in parents and trashed = false"
     )
     resp = service.files().list(q=q, spaces="drive", fields="files(id, name, webViewLink)").execute()
     files = resp.get("files", [])

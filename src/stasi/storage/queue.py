@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, Callable, Optional
+from typing import Awaitable, Callable, Iterator, Optional
 
 from stasi.config import SpoolSettings
-from stasi.storage.base import StorageBackend
+from stasi.storage.base import NullStorageBackend, StorageBackend
 
 logger = logging.getLogger(__name__)
 
@@ -76,10 +77,12 @@ class UploadQueueManager:
         self.spool_dir.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with contextlib.closing(sqlite3.connect(self.db_path, timeout=15.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            with conn:
+                yield conn
 
     def _init_db(self) -> None:
         with self._connect() as conn:
@@ -103,16 +106,25 @@ class UploadQueueManager:
                     uploaded_at REAL,
                     notify_chat_id INTEGER,
                     notify_message_id INTEGER,
-                    event_key TEXT
+                    event_key TEXT,
+                    local_deleted INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
             cols = {row[1] for row in conn.execute("PRAGMA table_info(uploads)").fetchall()}
             if "event_key" not in cols:
                 conn.execute("ALTER TABLE uploads ADD COLUMN event_key TEXT")
+            if "local_deleted" not in cols:
+                conn.execute(
+                    "ALTER TABLE uploads ADD COLUMN local_deleted INTEGER NOT NULL DEFAULT 0"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_uploads_status_retry "
                 "ON uploads (status, next_retry_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_uploads_prune "
+                "ON uploads (status, local_deleted, uploaded_at)"
             )
 
     def enqueue(
@@ -263,55 +275,76 @@ class UploadQueueManager:
     def prune_uploaded_spool(self) -> int:
         """
         Deletes ONLY already-uploaded local spool files that exceed retention_days or max_spool_gb.
-        Never deletes files still waiting to upload!
+        Never deletes files still waiting to upload, and never deletes files when using the
+        local-only ('none') backend.
         """
+        if isinstance(self.backend, NullStorageBackend):
+            return 0
+
         now = time.time()
         removed = 0
         max_age_sec = self.settings.retention_days * 86400
+        deleted_ids: list[int] = []
 
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, local_path, uploaded_at FROM uploads
-                WHERE status = 'uploaded'
-                ORDER BY uploaded_at ASC
-                """
-            ).fetchall()
+        try:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT id, local_path, uploaded_at FROM uploads
+                    WHERE status = 'uploaded' AND local_deleted = 0
+                    ORDER BY uploaded_at ASC
+                    """
+                ).fetchall()
 
-        # 1. Age-based pruning (if retention_days == 0, delete immediately after upload)
-        remaining: list[tuple[int, Path, int]] = []
-        total_bytes = 0
-        for row in rows:
-            p = Path(row["local_path"])
-            if not p.exists():
-                continue
-            try:
-                size = p.stat().st_size
-            except OSError:
-                continue
-            age = now - float(row["uploaded_at"] or now)
-            if self.settings.retention_days == 0 or age > max_age_sec:
-                try:
-                    p.unlink()
-                    removed += 1
+            # 1. Age-based pruning (if retention_days == 0, delete immediately after upload)
+            remaining: list[tuple[int, Path, int]] = []
+            total_bytes = 0
+            for row in rows:
+                row_id = int(row["id"])
+                p = Path(row["local_path"])
+                if not p.exists():
+                    deleted_ids.append(row_id)
                     continue
-                except OSError:
-                    pass
-            remaining.append((int(row["id"]), p, size))
-            total_bytes += size
-
-        # 2. Size-based pruning of oldest uploaded files if spool exceeds cap
-        max_bytes = int(self.settings.max_spool_gb * (1024**3))
-        if max_bytes > 0 and total_bytes > max_bytes:
-            for _row_id, p, size in remaining:
-                if total_bytes <= max_bytes:
-                    break
                 try:
-                    p.unlink()
-                    total_bytes -= size
-                    removed += 1
+                    size = p.stat().st_size
                 except OSError:
                     continue
+                age = now - float(row["uploaded_at"] or now)
+                if self.settings.retention_days == 0 or age > max_age_sec:
+                    try:
+                        p.unlink()
+                        removed += 1
+                        deleted_ids.append(row_id)
+                        continue
+                    except OSError:
+                        pass
+                remaining.append((row_id, p, size))
+                total_bytes += size
+
+            # 2. Size-based pruning of oldest uploaded files if spool exceeds cap
+            max_bytes = int(self.settings.max_spool_gb * (1024**3))
+            if max_bytes > 0 and total_bytes > max_bytes:
+                for row_id, p, size in remaining:
+                    if total_bytes <= max_bytes:
+                        break
+                    try:
+                        p.unlink()
+                        total_bytes -= size
+                        removed += 1
+                        deleted_ids.append(row_id)
+                    except OSError:
+                        continue
+
+            if deleted_ids:
+                with self._connect() as conn:
+                    conn.executemany(
+                        "UPDATE uploads SET local_deleted = 1 WHERE id = ?",
+                        [(row_id,) for row_id in deleted_ids],
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error pruning uploaded spool")
 
         if removed:
             logger.info("Pruned %d uploaded local spool file(s)", removed)
@@ -387,20 +420,31 @@ class UploadQueueManager:
     async def _worker_loop(self) -> None:
         logger.info("Upload queue worker started (backend=%s)", self.backend.name)
         while not self._stop_event.is_set():
-            did_work = await self.process_one_now()
-
-            now = time.time()
-            if now - self._last_prune_ts > 300:
-                await asyncio.to_thread(self.prune_uploaded_spool)
-                self._last_prune_ts = now
-
-            if did_work:
-                continue
-
-            self._wakeup.clear()
             try:
-                await asyncio.wait_for(
-                    self._wakeup.wait(), timeout=float(self.settings.worker_poll_seconds)
-                )
-            except asyncio.TimeoutError:
-                pass
+                did_work = await self.process_one_now()
+
+                now = time.time()
+                if now - self._last_prune_ts > 300:
+                    await asyncio.to_thread(self.prune_uploaded_spool)
+                    self._last_prune_ts = now
+
+                if did_work:
+                    continue
+
+                self._wakeup.clear()
+                try:
+                    await asyncio.wait_for(
+                        self._wakeup.wait(), timeout=float(self.settings.worker_poll_seconds)
+                    )
+                except asyncio.TimeoutError:
+                    pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Error in upload queue worker loop")
+                try:
+                    await asyncio.wait_for(
+                        self._stop_event.wait(), timeout=float(self.settings.worker_poll_seconds)
+                    )
+                except asyncio.TimeoutError:
+                    pass

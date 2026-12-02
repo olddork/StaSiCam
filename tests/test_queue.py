@@ -1,11 +1,14 @@
 """Unit tests for durable SQLite upload spool queue, retries, and safe pruning."""
 
+import asyncio
+import logging
+import sqlite3
 from pathlib import Path
 
 import pytest
 
 from stasi.config import SpoolSettings
-from stasi.storage.base import StorageBackend, UploadResult
+from stasi.storage.base import NullStorageBackend, StorageBackend, UploadResult
 from stasi.storage.queue import UploadJob, UploadQueueManager
 
 
@@ -152,3 +155,151 @@ async def test_legacy_db_migrates_event_key_column(tmp_path: Path) -> None:
     await queue.process_one_now()
     assert len(completed) == 1
     assert completed[0].event_key == "cam1:999"
+
+
+@pytest.mark.asyncio
+async def test_worker_loop_survives_transient_sqlite_error_and_cancels_cleanly(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    clip = spool / "cam1_clip.mp4"
+    clip.write_bytes(b"payload")
+
+    queue = UploadQueueManager(
+        db_path=tmp_path / "queue.db",
+        spool_dir=spool,
+        backend=FakeBackend(),
+        settings=SpoolSettings(worker_poll_seconds=1),
+    )
+    queue.enqueue(clip, "cam1", "Living Room", "2026-11-25", "motion_clip")
+
+    orig_process = queue.process_one_now
+    calls = 0
+
+    async def flaky_process() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return await orig_process()
+
+    monkeypatch.setattr(queue, "process_one_now", flaky_process)
+
+    with caplog.at_level(logging.ERROR):
+        queue.start()
+        for _ in range(40):
+            if queue.get_stats().uploaded_total == 1:
+                break
+            await asyncio.sleep(0.1)
+        await queue.stop()
+
+    assert queue.get_stats().uploaded_total == 1
+    assert any("Error in upload queue worker loop" in r.message for r in caplog.records)
+
+
+def test_prune_uploaded_spool_catches_sqlite_error(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue = UploadQueueManager(
+        db_path=tmp_path / "queue.db",
+        spool_dir=tmp_path / "spool",
+        backend=FakeBackend(),
+        settings=SpoolSettings(retention_days=0),
+    )
+
+    def broken_connect():
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(queue, "_connect", broken_connect)
+    with caplog.at_level(logging.ERROR):
+        removed = queue.prune_uploaded_spool()
+
+    assert removed == 0
+    assert any("Error pruning uploaded spool" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_prune_skipped_for_null_storage_backend(tmp_path: Path) -> None:
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    clip = spool / "local_only.mp4"
+    clip.write_bytes(b"only local copy")
+
+    queue = UploadQueueManager(
+        db_path=tmp_path / "queue.db",
+        spool_dir=spool,
+        backend=NullStorageBackend(),
+        settings=SpoolSettings(retention_days=0, max_spool_gb=0.000001),
+    )
+    queue.enqueue(clip, "cam1", "Living Room", "2026-11-25", "motion_clip")
+    await queue.process_one_now()
+
+    assert queue.get_stats().uploaded_total == 1
+    assert queue.prune_uploaded_spool() == 0
+    assert clip.exists()
+
+
+@pytest.mark.asyncio
+async def test_prune_marks_local_deleted_and_migrates_legacy_db(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_queue.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE uploads (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                local_path TEXT NOT NULL,
+                cam_id TEXT NOT NULL,
+                cam_name TEXT NOT NULL,
+                date_folder TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_retry_at REAL NOT NULL DEFAULT 0,
+                remote_id TEXT,
+                web_link TEXT,
+                last_error TEXT,
+                created_at REAL NOT NULL,
+                uploaded_at REAL,
+                notify_chat_id INTEGER,
+                notify_message_id INTEGER
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO uploads (
+                local_path, cam_id, cam_name, date_folder, kind,
+                status, attempts, next_retry_at, remote_id, created_at, uploaded_at
+            ) VALUES (?, 'cam1', 'Living Room', '2026-11-20', 'motion_clip',
+                      'uploaded', 0, 0, 'old_id', 100.0, 101.0)
+            """,
+            (str(tmp_path / "spool" / "already_gone.mp4"),),
+        )
+    conn.close()
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    clip = spool / "fresh.mp4"
+    clip.write_bytes(b"video bytes")
+
+    queue = UploadQueueManager(
+        db_path=db_path,
+        spool_dir=spool,
+        backend=FakeBackend(),
+        settings=SpoolSettings(retention_days=0),
+    )
+    queue.enqueue(clip, "cam1", "Living Room", "2026-11-26", "motion_clip")
+    await queue.process_one_now()
+
+    removed = queue.prune_uploaded_spool()
+    assert removed == 1
+    assert not clip.exists()
+    assert queue.get_stats().uploaded_total == 2
+
+    with queue._connect() as conn:
+        rows = conn.execute("SELECT id, local_deleted FROM uploads ORDER BY id ASC").fetchall()
+        assert [(r["id"], r["local_deleted"]) for r in rows] == [(1, 1), (2, 1)]
+
+    # Second prune should find no unpruned rows and return 0
+    assert queue.prune_uploaded_spool() == 0

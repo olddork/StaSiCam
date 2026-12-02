@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ from typing import Any, Optional
 import yaml
 from dotenv import load_dotenv
 
+logger = logging.getLogger(__name__)
 
 ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 
@@ -86,6 +88,11 @@ def _parse_chat_ids(raw: Any) -> list[int]:
 
 VALID_RTSP_TRANSPORTS = ("udp", "tcp", "proxy")
 VALID_AUDIO_FIXES = ("dedup_pcma_16k", "none", "mute")
+RESERVED_SHORT_IDS: frozenset[str] = frozenset(
+    {"all", "none", "help", "status", "menu", "logs", "live", "file", "err", "errors"}
+)
+MIN_PTZ_SETTLE_SECONDS = 6
+DEFAULT_PTZ_SETTLE_SECONDS = 6
 
 
 @dataclass
@@ -178,7 +185,7 @@ class MotionConfig:
     height: int = 90
     sensitivity: Sensitivity = Sensitivity.MEDIUM
     cooldown_seconds: int = 5
-    ptz_settle_seconds: int = 6
+    ptz_settle_seconds: int = DEFAULT_PTZ_SETTLE_SECONDS
     exclude_zones: list[list[float]] = field(default_factory=list)
 
 
@@ -223,7 +230,6 @@ def normalize_short_id(raw: str) -> str:
 
 def _derive_short_id(cam_id: str, name: str, raw_short: Optional[str], used: set[str]) -> str:
     """Produces a short, recognizable, unique handle for slash commands."""
-    reserved = {"all", "none", "help", "status"}
     candidates: list[str] = []
     if raw_short:
         candidates.append(normalize_short_id(raw_short))
@@ -245,12 +251,12 @@ def _derive_short_id(cam_id: str, name: str, raw_short: Optional[str], used: set
     candidates.append(normalize_short_id(cam_id))
 
     for cand in candidates:
-        if cand and cand not in reserved and cand not in used:
+        if cand and cand not in RESERVED_SHORT_IDS and cand not in used:
             return cand
 
     base = normalize_short_id(raw_short or cam_id) or "cam"
     idx = 2
-    while f"{base}{idx}" in used:
+    while f"{base}{idx}" in RESERVED_SHORT_IDS or f"{base}{idx}" in used:
         idx += 1
     return f"{base}{idx}"
 
@@ -296,10 +302,10 @@ def load_config(
             f"(copy config/cameras.yaml.example to config/cameras.yaml)"
         )
 
-    raw_cfg = _expand_env(yaml.safe_load(config_file.read_text(encoding="utf-8")) or {})
-    raw_cams = _expand_env(yaml.safe_load(cameras_file.read_text(encoding="utf-8")) or {})
+    raw_cfg = _expand_env(yaml.safe_load(config_file.read_text(encoding="utf-8")) or {}) or {}
+    raw_cams = _expand_env(yaml.safe_load(cameras_file.read_text(encoding="utf-8")) or {}) or {}
 
-    app_raw = raw_cfg.get("app", {})
+    app_raw = raw_cfg.get("app") or {}
     raw_transport = str(app_raw.get("rtsp_transport", "udp")).strip().lower()
     if raw_transport not in VALID_RTSP_TRANSPORTS:
         raise ValueError(
@@ -336,7 +342,7 @@ def load_config(
         error_alert_cooldown_seconds=max(60, int(health_raw.get("error_alert_cooldown_seconds", 900))),
     )
 
-    tg_raw = raw_cfg.get("telegram", {})
+    tg_raw = raw_cfg.get("telegram") or {}
     raw_autodel = int(tg_raw.get("auto_delete_hours", 0) or 0)
     if raw_autodel not in (0, 24, 48):
         raise ValueError(
@@ -350,7 +356,7 @@ def load_config(
         auto_delete_hours=raw_autodel,
     )
 
-    rec_raw = raw_cfg.get("recording", {})
+    rec_raw = raw_cfg.get("recording") or {}
     post_sec = max(1, int(rec_raw.get("post_seconds", 10)))
     raw_audio_fix = str(rec_raw.get("audio_fix", "dedup_pcma_16k")).strip().lower()
     if raw_audio_fix not in VALID_AUDIO_FIXES:
@@ -369,9 +375,9 @@ def load_config(
         audio_fix=raw_audio_fix,
     )
 
-    st_raw = raw_cfg.get("storage", {})
-    gd_raw = st_raw.get("gdrive", {})
-    sp_raw = st_raw.get("spool", {})
+    st_raw = raw_cfg.get("storage") or {}
+    gd_raw = st_raw.get("gdrive") or {}
+    sp_raw = st_raw.get("spool") or {}
     mirror_raw = st_raw.get("mirror_dir")
     storage_settings = StorageSettings(
         backend=str(st_raw.get("backend", "gdrive")).lower(),
@@ -395,7 +401,7 @@ def load_config(
     cameras: list[CameraConfig] = []
     seen_ids: set[str] = set()
     used_short_ids: set[str] = set()
-    for item in raw_cams.get("cameras", []):
+    for item in (raw_cams.get("cameras") or []):
         cam_id = str(item["id"]).strip()
         if not cam_id or cam_id in seen_ids:
             raise ValueError(f"Duplicate or empty camera id: {cam_id!r}")
@@ -409,7 +415,8 @@ def load_config(
         )
         used_short_ids.add(short_id)
 
-        m_raw = item.get("motion", {}) or {}
+        m_raw = item.get("motion") or {}
+        raw_ptz_settle = m_raw.get("ptz_settle_seconds")
         motion_cfg = MotionConfig(
             enabled=bool(m_raw.get("enabled", True)),
             fps=max(1, int(m_raw.get("fps", 2))),
@@ -417,7 +424,10 @@ def load_config(
             height=max(24, int(m_raw.get("height", 90))),
             sensitivity=Sensitivity(m_raw.get("sensitivity", "medium")),
             cooldown_seconds=max(0, int(m_raw.get("cooldown_seconds", 5))),
-            ptz_settle_seconds=max(0, int(m_raw.get("ptz_settle_seconds", 4))),
+            ptz_settle_seconds=max(
+                MIN_PTZ_SETTLE_SECONDS,
+                int(raw_ptz_settle if raw_ptz_settle is not None else DEFAULT_PTZ_SETTLE_SECONDS),
+            ),
             exclude_zones=[
                 [float(c) for c in zone]
                 for zone in (m_raw.get("exclude_zones") or [])
@@ -425,7 +435,7 @@ def load_config(
             ],
         )
 
-        p_raw = item.get("ptz", {}) or {}
+        p_raw = item.get("ptz") or {}
         ptz_cfg = PTZConfig(
             type=str(p_raw.get("type", "none")).lower(),
             host=str(p_raw.get("host", "")),
@@ -500,13 +510,28 @@ class RuntimeStateStore:
         self._load()
 
     def _load(self) -> None:
-        if self.state_file.exists():
+        if not self.state_file.exists():
+            return
+        try:
+            loaded = json.loads(self.state_file.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError(
+                    f"Expected JSON object in {self.state_file}, got {type(loaded).__name__}"
+                )
+            self._data = loaded
+        except Exception as exc:
+            bad_path = self.state_file.with_name(f"{self.state_file.name}.bad")
+            logger.error(
+                "Corrupt state file %s (%s); renaming to %s and starting fresh",
+                self.state_file,
+                exc,
+                bad_path,
+            )
             try:
-                loaded = json.loads(self.state_file.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    self._data = loaded
-            except Exception:
-                self._data = {}
+                self.state_file.replace(bad_path)
+            except OSError as rename_exc:
+                logger.error("Failed to rename corrupt state file %s: %s", self.state_file, rename_exc)
+            self._data = {}
 
     def _save(self) -> None:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
