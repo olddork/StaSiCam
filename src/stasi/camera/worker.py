@@ -9,11 +9,11 @@ import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from stasi.camera.mediamtx import MediaMTXClient
 from stasi.camera.motion import MotionResult, MotionStreamRunner
-from stasi.camera.recorder import CameraRecorder
+from stasi.camera.recorder import CameraRecorder, redact_credentials
 from stasi.config import (
     VALID_RTSP_TRANSPORTS,
     CameraConfig,
@@ -28,6 +28,8 @@ from stasi.ptz import PTZController, PTZDirection, PTZPreset, create_ptz_control
 logger = logging.getLogger(__name__)
 
 RESERVED_SHORT_IDS = {"all", "none", "help", "status", "menu", "logs", "live", "file", "err", "errors"}
+CLOCK_SYNC_INTERVAL_SECONDS = 86400.0
+CLOCK_DRIFT_THRESHOLD_SECONDS = 10.0
 
 
 @dataclass
@@ -74,17 +76,43 @@ class CameraWorker:
         raw_short = saved.get("short_id") or cam_cfg.short_id or cam_cfg.id
         self.short_id: str = normalize_short_id(str(raw_short)) or cam_cfg.id.lower()
 
+        default_mode = cam_cfg.recording_mode or rec_settings.default_mode
         saved_mode = saved.get("recording_mode")
-        initial_mode = (
-            RecordingMode(saved_mode)
-            if saved_mode
-            else (cam_cfg.recording_mode or rec_settings.default_mode)
-        )
+        if saved_mode:
+            try:
+                initial_mode = RecordingMode(saved_mode)
+            except (ValueError, TypeError):
+                logger.warning(
+                    "[%s] Ignoring invalid saved recording_mode %r in state.json; falling back to %s",
+                    cam_cfg.id,
+                    saved_mode,
+                    default_mode.value,
+                )
+                initial_mode = default_mode
+        else:
+            initial_mode = default_mode
+
         saved_sens = saved.get("sensitivity")
         if saved_sens:
-            cam_cfg.motion.sensitivity = Sensitivity(saved_sens)
+            try:
+                cam_cfg.motion.sensitivity = Sensitivity(saved_sens)
+            except (ValueError, TypeError):
+                logger.warning(
+                    "[%s] Ignoring invalid saved sensitivity %r in state.json; falling back to %s",
+                    cam_cfg.id,
+                    saved_sens,
+                    cam_cfg.motion.sensitivity.value,
+                )
 
-        saved_mute = float(saved.get("muted_until_ts", 0.0) or 0.0)
+        try:
+            saved_mute = float(saved.get("muted_until_ts", 0.0) or 0.0)
+        except (ValueError, TypeError):
+            logger.warning(
+                "[%s] Ignoring invalid saved muted_until_ts %r in state.json",
+                cam_cfg.id,
+                saved.get("muted_until_ts"),
+            )
+            saved_mute = 0.0
 
         self._error_events: deque[tuple[float, str]] = deque(maxlen=200)
         self._last_upstream_drop_ts: float = 0.0
@@ -103,6 +131,7 @@ class CameraWorker:
             on_upstream_drop=self.record_proxy_upstream_drop,
         )
         self._initial_mode = initial_mode
+        self.recorder._mode = initial_mode
 
         self.motion_runner = MotionStreamRunner(
             cam_id=cam_cfg.id,
@@ -127,7 +156,8 @@ class CameraWorker:
         self._muted_until_ts: float = saved_mute if saved_mute > time.time() else 0.0
         self._ptz_suppress_until_ts: float = 0.0
         self._handling_event = False
-        self._last_clock_sync_ts: float = 0.0
+        self._last_clock_sync_ts: Optional[float] = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.last_motion_dt: Optional[datetime.datetime] = None
         self.offline_since_ts: Optional[float] = time.time()
 
@@ -146,15 +176,18 @@ class CameraWorker:
     @property
     def is_healthy(self) -> bool:
         """True if this camera is actively delivering frames on its monitored stream(s)."""
+        ring_required = self.recording_mode in (RecordingMode.PRE_POST, RecordingMode.CONTINUOUS)
+        if self.cfg.motion.enabled and ring_required:
+            return self.motion_runner.online and self.recorder.is_ring_fresh()
         if self.cfg.motion.enabled:
             return self.motion_runner.online
-        if self.recording_mode in (RecordingMode.PRE_POST, RecordingMode.CONTINUOUS):
+        if ring_required:
             return self.recorder.is_ring_fresh()
         return True
 
     @property
     def last_error(self) -> str:
-        return self.motion_runner.last_error or self.recorder.last_error
+        return redact_credentials(self.motion_runner.last_error or self.recorder.last_error)
 
     def offline_duration_seconds(self) -> Optional[float]:
         if self.is_healthy or self.offline_since_ts is None:
@@ -193,7 +226,7 @@ class CameraWorker:
                     logger.warning(
                         "[%s] MediaMTX proxy unavailable (%s); falling back to direct UDP",
                         self.id,
-                        exc,
+                        redact_credentials(str(exc)),
                     )
                     self.rtsp_transport = "udp"
                     self.recorder.main_rtsp = self.cfg.main_rtsp
@@ -224,6 +257,12 @@ class CameraWorker:
         )
 
     async def stop(self) -> None:
+        if self._bg_tasks:
+            pending = list(self._bg_tasks)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._bg_tasks.clear()
         await self.motion_runner.stop()
         await self.recorder.stop()
 
@@ -425,12 +464,20 @@ class CameraWorker:
             self.offline_since_ts = None
             self._upstream_drop_active = False
             now_mono = time.monotonic()
-            if self.ptz.supported and (now_mono - self._last_clock_sync_ts) >= 60.0:
+            drift = abs(getattr(self.ptz, "_clock_offset", 0.0) or 0.0)
+            should_sync = (
+                self._last_clock_sync_ts is None
+                or (now_mono - self._last_clock_sync_ts) >= CLOCK_SYNC_INTERVAL_SECONDS
+                or drift >= CLOCK_DRIFT_THRESHOLD_SECONDS
+            )
+            if self.ptz.supported and should_sync:
                 self._last_clock_sync_ts = now_mono
                 try:
-                    asyncio.get_running_loop().create_task(
+                    task = asyncio.get_running_loop().create_task(
                         self._sync_clock_background(), name=f"clock-sync-{self.id}"
                     )
+                    self._bg_tasks.add(task)
+                    task.add_done_callback(self._bg_tasks.discard)
                 except RuntimeError:
                     pass
         elif self.offline_since_ts is None:
@@ -439,7 +486,8 @@ class CameraWorker:
 
     def record_rtsp_error(self, detail: str, now: Optional[float] = None) -> None:
         ts = time.time() if now is None else now
-        lines = [ln.strip() for ln in (detail or "").splitlines() if ln.strip()]
+        clean_detail = redact_credentials(detail or "")
+        lines = [ln.strip() for ln in clean_detail.splitlines() if ln.strip()]
         summary = lines[0] if lines else "RTSP stream error"
         if len(summary) > 180:
             summary = summary[:177] + "..."
@@ -476,7 +524,7 @@ class CameraWorker:
         backoff_sec = min(300.0, 60.0 * (2 ** (self._consecutive_clip_failures - 1)))
         self._failure_backoff_until_ts = time.time() + backoff_sec
         if detail:
-            self.record_rtsp_error(detail)
+            self.record_rtsp_error(redact_credentials(detail))
         logger.warning(
             "[%s] Backing off motion capture for %.0fs after RTSP failure (#%d)",
             self.id,
@@ -519,10 +567,15 @@ class CameraWorker:
             self.recording_mode.value,
         )
 
+        finish_clip: Optional[Callable[[], Awaitable[Path]]] = None
+        clip_started = False
+
         try:
             snap_path = self._event_file_path(kind="motion", ext="jpg", now=dt)
             clip_path = self._event_file_path(kind="motion", ext="mp4", now=dt)
-            motion_ts_fn = lambda: self._active_motion_ts
+
+            def motion_ts_fn() -> float:
+                return self._active_motion_ts
 
             if self.recording_mode == RecordingMode.POST_ONLY:
                 finish_clip = await self.recorder.start_post_only_event(
@@ -532,7 +585,10 @@ class CameraWorker:
                 )
 
                 async def _record_clip_safe() -> Optional[Path]:
+                    nonlocal clip_started
+                    clip_started = True
                     try:
+                        assert finish_clip is not None
                         clip_res = await finish_clip()
                         if clip_res is not None:
                             if not self.recorder.last_clip_truncated:
@@ -541,7 +597,7 @@ class CameraWorker:
                             self._record_capture_failure("Post-only clip returned empty result")
                         return clip_res
                     except Exception as exc:
-                        self._record_capture_failure(str(exc))
+                        self._record_capture_failure(redact_credentials(str(exc)))
                         logger.exception("[%s] Failed recording motion clip", self.id)
                         return None
                     finally:
@@ -551,6 +607,8 @@ class CameraWorker:
                 await self.recorder.capture_snapshot(snap_path, prefer_ring=True)
 
                 async def _record_clip_safe() -> Optional[Path]:
+                    nonlocal clip_started
+                    clip_started = True
                     try:
                         clip_res = await self.recorder.record_motion_clip(
                             clip_path,
@@ -562,28 +620,54 @@ class CameraWorker:
                             self._record_capture_failure("Motion clip returned empty result")
                         return clip_res
                     except Exception as exc:
-                        self._record_capture_failure(str(exc))
+                        self._record_capture_failure(redact_credentials(str(exc)))
                         logger.exception("[%s] Failed recording motion clip", self.id)
                         return None
                     finally:
                         self._last_alert_ts = time.time()
                         self._handling_event = False
-
-            clip_task = asyncio.create_task(
-                _record_clip_safe(), name=f"motion-clip-{self.id}"
-            )
-            event = MotionAlertEvent(
-                cam_id=self.id,
-                cam_name=self.name,
-                short_id=self.short_id,
-                timestamp=dt,
-                changed_percent=result.changed_percent,
-                snapshot_path=snap_path,
-                clip_task=clip_task,
-            )
-            await self.on_motion_alert(event)
         except Exception as exc:
-            self._record_capture_failure(str(exc))
+            self._record_capture_failure(redact_credentials(str(exc)))
             self._last_alert_ts = time.time()
             self._handling_event = False
             logger.exception("[%s] Failed handling motion event", self.id)
+            return
+
+        clip_task = asyncio.create_task(
+            _record_clip_safe(), name=f"motion-clip-{self.id}"
+        )
+        self._bg_tasks.add(clip_task)
+        clip_task.add_done_callback(self._bg_tasks.discard)
+        event = MotionAlertEvent(
+            cam_id=self.id,
+            cam_name=self.name,
+            short_id=self.short_id,
+            timestamp=dt,
+            changed_percent=result.changed_percent,
+            snapshot_path=snap_path,
+            clip_task=clip_task,
+        )
+        try:
+            await self.on_motion_alert(event)
+        except Exception:
+            logger.exception("[%s] Failed delivering motion alert", self.id)
+            clip_task.cancel()
+            try:
+                await clip_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.debug("[%s] Error awaiting cancelled clip_task", self.id, exc_info=True)
+            if finish_clip is not None and not clip_started:
+                cleanup_task = asyncio.create_task(
+                    finish_clip(), name=f"motion-clip-cleanup-{self.id}"
+                )
+                await asyncio.sleep(0)
+                if not cleanup_task.done():
+                    cleanup_task.cancel()
+                try:
+                    await cleanup_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            self._last_alert_ts = time.time()
+            self._handling_event = False

@@ -40,15 +40,19 @@ def probe_camera_endpoint(cam: CameraWorker, timeout: float = 3.0) -> str:
     """
     Lightweight non-destructive network probe to distinguish a dead/powered-off camera
     from a camera that is still on the LAN with a wedged RTSP server.
-    Intentionally probes ONVIF/HTTP rather than RTSP (:554) so we never consume or disturb
-    a 2-slot LIVE555 RTSP session table while the camera is recovering.
+    Probes the configured PTZ host/port when PTZ is configured, otherwise falls back
+    to the RTSP host/port extracted from main_rtsp.
     """
-    host, _rtsp_port = _extract_rtsp_host_port(cam.cfg.main_rtsp)
-    if not host:
+    rtsp_host, rtsp_port = _extract_rtsp_host_port(cam.cfg.main_rtsp)
+    ptz_host = cam.cfg.ptz.host.strip()
+    if ptz_host:
+        probe_host = ptz_host
+        probe_port = cam.cfg.ptz.port or 80
+    elif rtsp_host:
+        probe_host = rtsp_host
+        probe_port = rtsp_port
+    else:
         return cam.last_error or "Stream offline."
-
-    probe_host = cam.cfg.ptz.host or host
-    probe_port = cam.cfg.ptz.port or 80
     lan_tcp_ok = False
     lan_err = ""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -204,8 +208,6 @@ class CameraHealthMonitor:
                         diagnosis=diagnosis,
                         timestamp=datetime.datetime.now(),
                     )
-                    st.alerted_offline = True
-                    emitted.append(ev)
                     logger.warning(
                         "[%s] Camera offline for %.0fs (>= %ds); sending Telegram alert: %s",
                         cam.id,
@@ -217,6 +219,9 @@ class CameraHealthMonitor:
                         await self.on_health_event(ev)
                     except Exception:
                         logger.exception("[%s] Failed sending camera offline alert", cam.id)
+                    else:
+                        st.alerted_offline = True
+                        emitted.append(ev)
 
             # Check repeated RTSP/capture error bursts (while not already alerted as continuously offline)
             threshold = self.settings.error_burst_threshold

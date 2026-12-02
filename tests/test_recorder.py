@@ -198,7 +198,7 @@ async def test_manual_snapshot_prefers_live_ring_over_third_rtsp_connection(tmp_
         path.write_bytes(b"\xff\xd8\xff\xd9")
         return path
 
-    async def fake_run_ffmpeg(_cmd: list[str], _timeout: float) -> tuple[int, str]:
+    async def fake_run_ffmpeg(_cmd: list[str], timeout: float) -> tuple[int, str]:
         nonlocal rtsp_called
         rtsp_called = True
         return 1, "should not be called"
@@ -842,3 +842,313 @@ def test_ring_prune_cap_scales_with_ring_segment_seconds(tmp_path: Path) -> None
     assert len(remaining) == 200
     assert remaining[0] == "seg_6000_000011.ts"
     assert remaining[-1] == "seg_6000_000210.ts"
+
+
+def test_worker_falls_back_on_invalid_saved_mode_and_sensitivity(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import json
+    import logging
+
+    from stasi.camera.worker import CameraWorker, MotionAlertEvent
+    from stasi.config import MotionConfig, RuntimeStateStore, Sensitivity
+
+    state_file = tmp_path / "state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "cam1": {
+                    "recording_mode": "not_a_real_mode",
+                    "sensitivity": "ultra_invalid",
+                    "muted_until_ts": "bad_float",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cam = CameraConfig(
+        id="cam1",
+        short_id="wg",
+        name="Wintergarten",
+        main_rtsp="rtsp://127.0.0.1/main",
+        sub_rtsp="rtsp://127.0.0.1/sub",
+        recording_mode=RecordingMode.POST_ONLY,
+        motion=MotionConfig(sensitivity=Sensitivity.LOW),
+    )
+
+    async def noop(_ev: MotionAlertEvent) -> None:
+        pass
+
+    with caplog.at_level(logging.WARNING):
+        worker = CameraWorker(
+            cam_cfg=cam,
+            rec_settings=RecordingSettings(default_mode=RecordingMode.PRE_POST),
+            ffmpeg_bin="ffmpeg",
+            spool_dir=tmp_path / "spool",
+            ram_dir=tmp_path / "ram",
+            continuous_dir=tmp_path / "cont",
+            state_store=RuntimeStateStore(state_file),
+            on_motion_alert=noop,
+        )
+
+    assert worker._initial_mode == RecordingMode.POST_ONLY
+    assert worker.recording_mode == RecordingMode.POST_ONLY
+    assert worker.sensitivity == Sensitivity.LOW
+    assert any("invalid saved recording_mode" in rec.message for rec in caplog.records)
+    assert any("invalid saved sensitivity" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_worker_cancels_clip_task_when_alert_delivery_fails_without_capture_backoff(
+    tmp_path: Path,
+) -> None:
+    from stasi.camera.motion import MotionResult
+    from stasi.camera.worker import CameraWorker, MotionAlertEvent
+    from stasi.config import MotionConfig, RuntimeStateStore
+
+    cam = CameraConfig(
+        id="cam1",
+        short_id="wg",
+        name="Wintergarten",
+        main_rtsp="rtsp://127.0.0.1/main",
+        sub_rtsp="rtsp://127.0.0.1/sub",
+        recording_mode=RecordingMode.POST_ONLY,
+        motion=MotionConfig(cooldown_seconds=5),
+    )
+    seen_clip_tasks: list[asyncio.Task[Path | None]] = []
+    finish_cancelled = asyncio.Event()
+
+    async def failing_alert(ev: MotionAlertEvent) -> None:
+        seen_clip_tasks.append(ev.clip_task)
+        await asyncio.sleep(0)
+        raise RuntimeError("Telegram send_photo failed")
+
+    worker = CameraWorker(
+        cam_cfg=cam,
+        rec_settings=RecordingSettings(default_mode=RecordingMode.POST_ONLY),
+        ffmpeg_bin="ffmpeg",
+        spool_dir=tmp_path / "spool",
+        ram_dir=tmp_path / "ram",
+        continuous_dir=tmp_path / "cont",
+        state_store=RuntimeStateStore(tmp_path / "state.json"),
+        on_motion_alert=failing_alert,
+    )
+
+    async def fake_start_post_only(snap_path: Path, _clip_path: Path, **_kwargs):
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
+        snap_path.write_bytes(b"\xff\xd8\xff\xd9")
+
+        async def _finish() -> Path:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                finish_cancelled.set()
+                raise
+            raise AssertionError("unreachable")
+
+        return _finish
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(worker.recorder, "start_post_only_event", fake_start_post_only)
+        await worker._handle_motion_frame(
+            MotionResult(triggered=True, sustained=True, changed_percent=12.0, timestamp=200.0)
+        )
+
+    assert len(seen_clip_tasks) == 1
+    assert seen_clip_tasks[0].cancelled()
+    assert finish_cancelled.is_set()
+    assert worker._handling_event is False
+    assert worker._consecutive_clip_failures == 0
+    assert worker._failure_backoff_until_ts == 0.0
+    assert worker.recent_error_summary(600.0)[0] == 0
+
+
+def test_worker_is_healthy_requires_motion_and_fresh_ring_in_ring_modes(tmp_path: Path) -> None:
+    from stasi.camera.worker import CameraWorker, MotionAlertEvent
+    from stasi.config import MotionConfig, RuntimeStateStore
+
+    async def noop(_ev: MotionAlertEvent) -> None:
+        pass
+
+    for mode in (RecordingMode.PRE_POST, RecordingMode.CONTINUOUS):
+        cam = CameraConfig(
+            id=f"cam_{mode.value}",
+            short_id=mode.value[:4],
+            name="Test",
+            main_rtsp="rtsp://127.0.0.1/main",
+            sub_rtsp="rtsp://127.0.0.1/sub",
+            recording_mode=mode,
+            motion=MotionConfig(enabled=True),
+        )
+        worker = CameraWorker(
+            cam_cfg=cam,
+            rec_settings=RecordingSettings(default_mode=mode),
+            ffmpeg_bin="ffmpeg",
+            spool_dir=tmp_path / "spool",
+            ram_dir=tmp_path / "ram",
+            continuous_dir=tmp_path / "cont",
+            state_store=RuntimeStateStore(tmp_path / f"state_{mode.value}.json"),
+            on_motion_alert=noop,
+        )
+
+        # Motion online alone is NOT healthy when ring is empty/stale
+        worker.motion_runner.online = True
+        assert worker.is_healthy is False
+
+        # Fresh ring + motion online -> healthy
+        _write_seg(worker.recorder.ring_dir, "seg_1000_000001.ts", time.time())
+        assert worker.is_healthy is True
+
+        # Ring fresh but motion offline -> NOT healthy
+        worker.motion_runner.online = False
+        assert worker.is_healthy is False
+
+    # POST_ONLY only requires motion_runner.online
+    post_cam = CameraConfig(
+        id="cam_post",
+        short_id="post",
+        name="PostOnly",
+        main_rtsp="rtsp://127.0.0.1/main",
+        sub_rtsp="rtsp://127.0.0.1/sub",
+        recording_mode=RecordingMode.POST_ONLY,
+    )
+    post_worker = CameraWorker(
+        cam_cfg=post_cam,
+        rec_settings=RecordingSettings(default_mode=RecordingMode.POST_ONLY),
+        ffmpeg_bin="ffmpeg",
+        spool_dir=tmp_path / "spool",
+        ram_dir=tmp_path / "ram",
+        continuous_dir=tmp_path / "cont",
+        state_store=RuntimeStateStore(tmp_path / "state_post.json"),
+        on_motion_alert=noop,
+    )
+    post_worker.motion_runner.online = True
+    assert post_worker.is_healthy is True
+
+
+@pytest.mark.asyncio
+async def test_worker_clock_sync_runs_on_fresh_boot_and_throttles_24h_or_drift(
+    tmp_path: Path,
+) -> None:
+    from stasi.camera.worker import CLOCK_SYNC_INTERVAL_SECONDS, CameraWorker, MotionAlertEvent
+    from stasi.config import PTZConfig, RuntimeStateStore
+
+    cam = CameraConfig(
+        id="cam1",
+        short_id="wg",
+        name="Wintergarten",
+        main_rtsp="rtsp://127.0.0.1/main",
+        sub_rtsp="rtsp://127.0.0.1/sub",
+        ptz=PTZConfig(type="onvif_soap", host="192.168.1.50", port=8899),
+    )
+
+    async def noop(_ev: MotionAlertEvent) -> None:
+        pass
+
+    worker = CameraWorker(
+        cam_cfg=cam,
+        rec_settings=RecordingSettings(default_mode=RecordingMode.POST_ONLY),
+        ffmpeg_bin="ffmpeg",
+        spool_dir=tmp_path / "spool",
+        ram_dir=tmp_path / "ram",
+        continuous_dir=tmp_path / "cont",
+        state_store=RuntimeStateStore(tmp_path / "state.json"),
+        on_motion_alert=noop,
+    )
+    assert worker._last_clock_sync_ts is None
+
+    sync_calls = 0
+
+    async def fake_sync_clock() -> bool:
+        nonlocal sync_calls
+        sync_calls += 1
+        worker.ptz._clock_offset = 0.0  # type: ignore[attr-defined]
+        return True
+
+    mono_now = [12.0]  # Fresh boot (<60s monotonic uptime)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(worker.ptz, "sync_clock", fake_sync_clock)
+        mp.setattr("stasi.camera.worker.time.monotonic", lambda: mono_now[0])
+
+        # 1. Fresh boot (<60s uptime) syncs immediately
+        worker._on_stream_status(True)
+        await asyncio.gather(*list(worker._bg_tasks))
+        assert sync_calls == 1
+
+        # 2. Reconnect 5 minutes later (<24h, no drift) is throttled
+        mono_now[0] = 312.0
+        worker._on_stream_status(False)
+        worker._on_stream_status(True)
+        await asyncio.gather(*list(worker._bg_tasks))
+        assert sync_calls == 1
+
+        # 3. Reconnect with large clock drift triggers sync even before 24h
+        mono_now[0] = 600.0
+        worker.ptz._clock_offset = 45.0  # type: ignore[attr-defined]
+        worker._on_stream_status(False)
+        worker._on_stream_status(True)
+        await asyncio.gather(*list(worker._bg_tasks))
+        assert sync_calls == 2
+
+        # 4. Reconnect after 24h triggers sync again
+        mono_now[0] = 600.0 + CLOCK_SYNC_INTERVAL_SECONDS + 1.0
+        worker._on_stream_status(False)
+        worker._on_stream_status(True)
+        await asyncio.gather(*list(worker._bg_tasks))
+        assert sync_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_credentials_are_redacted_in_recorder_and_worker_errors(tmp_path: Path) -> None:
+    from stasi.camera.recorder import redact_credentials
+    from stasi.camera.worker import CameraWorker, MotionAlertEvent
+    from stasi.config import RuntimeStateStore
+
+    sample = (
+        "[rtsp @ 0x55a1b2] Error opening input rtsp://admin:SuperSecret99@192.168.1.50:554/live/ch00_0"
+    )
+    redacted = redact_credentials(sample)
+    assert "SuperSecret99" not in redacted
+    assert "admin:" not in redacted
+    assert "rtsp://***:***@192.168.1.50:554/live/ch00_0" in redacted
+    assert "[rtsp @ 0x55a1b2]" in redacted
+
+    cam = CameraConfig(
+        id="cam1",
+        short_id="wg",
+        name="Wintergarten",
+        main_rtsp="rtsp://admin:SuperSecret99@192.168.1.50:554/main",
+        sub_rtsp="rtsp://admin:SuperSecret99@192.168.1.50:554/sub",
+        recording_mode=RecordingMode.POST_ONLY,
+    )
+
+    async def noop(_ev: MotionAlertEvent) -> None:
+        pass
+
+    worker = CameraWorker(
+        cam_cfg=cam,
+        rec_settings=RecordingSettings(default_mode=RecordingMode.POST_ONLY),
+        ffmpeg_bin="ffmpeg",
+        spool_dir=tmp_path / "spool",
+        ram_dir=tmp_path / "ram",
+        continuous_dir=tmp_path / "cont",
+        state_store=RuntimeStateStore(tmp_path / "state.json"),
+        on_motion_alert=noop,
+    )
+
+    worker.record_rtsp_error(sample, now=1000.0)
+    count, detail, _ts = worker.recent_error_summary(600.0, now=1005.0)
+    assert count == 1
+    assert "SuperSecret99" not in detail
+    assert "rtsp://***:***@192.168.1.50:554/live/ch00_0" in detail
+
+    async def fake_run_ffmpeg(_cmd: list[str], timeout: float) -> tuple[int, str]:
+        return 1, sample
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("stasi.camera.recorder._run_ffmpeg", fake_run_ffmpeg)
+        with pytest.raises(RuntimeError) as exc_info:
+            await worker.recorder.capture_snapshot(tmp_path / "snap.jpg", prefer_ring=False)
+
+    assert "SuperSecret99" not in str(exc_info.value)
+    assert "rtsp://***:***@192.168.1.50:554/live/ch00_0" in str(exc_info.value)

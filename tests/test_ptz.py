@@ -58,3 +58,42 @@ async def test_onvif_sync_clock_posts_utc_and_posix_tz(monkeypatch: pytest.Monke
     assert len(posted) == 1
     assert posted[0][0] == "http://192.168.1.50:8899/onvif/device_service"
     assert "SetSystemDateAndTime" in posted[0][1]
+
+
+def test_onvif_discover_only_marks_discovered_when_capabilities_or_profiles_succeed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cam = OnvifSoapPTZ(PTZConfig(type="onvif_soap", host="192.168.1.50", port=8899))
+    caps_status = [0]
+    prof_status = [0]
+
+    def fake_post(_url: str, body_xml: str, use_wsse: bool, timeout: float = 5.0) -> tuple[int, str]:
+        if "GetSystemDateAndTime" in body_xml:
+            return 200, "<GetSystemDateAndTimeResponse/>"
+        if "GetCapabilities" in body_xml:
+            return caps_status[0], "<Capabilities/>"
+        if "GetProfiles" in body_xml:
+            return prof_status[0], '<GetProfilesResponse><Profiles token="PROF_1"/></GetProfilesResponse>'
+        return 500, "err"
+
+    monkeypatch.setattr(cam, "_post_soap", fake_post)
+
+    # 1. Both capabilities and profiles fail -> _discovered MUST stay False
+    cam._discover_sync()
+    assert cam._discovered is False
+
+    # 2. Profiles succeeds on retry -> _discovered becomes True and profile token is learned
+    prof_status[0] = 200
+    cam._discover_sync()
+    assert cam._discovered is True
+    assert cam._profile_token == "PROF_1"
+
+    # 3. Capabilities alone succeeding also sets _discovered = True
+    cam_cap = OnvifSoapPTZ(
+        PTZConfig(type="onvif_soap", host="192.168.1.50", port=8899, profile_token="FIXED")
+    )
+    caps_status[0] = 200
+    prof_status[0] = 0
+    monkeypatch.setattr(cam_cap, "_post_soap", fake_post)
+    cam_cap._discover_sync()
+    assert cam_cap._discovered is True

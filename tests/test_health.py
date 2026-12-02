@@ -10,12 +10,14 @@ from typing import Any
 import pytest
 
 from stasi.bot.telegram_bot import StaSiTelegramBot
-from stasi.camera.health import CameraHealthEvent, CameraHealthMonitor
+from stasi.camera.health import CameraHealthEvent, CameraHealthMonitor, probe_camera_endpoint
 from stasi.camera.worker import CameraWorker, MotionAlertEvent
 from stasi.config import (
     AppSettings,
     CameraConfig,
     HealthSettings,
+    PTZConfig,
+    RecordingMode,
     RecordingSettings,
     RuntimeStateStore,
     SpoolSettings,
@@ -45,13 +47,22 @@ class _FakeBotAPI:
         return SimpleNamespace(message_id=len(self.sent_messages))
 
 
-def _make_worker(tmp_path: Path, cam_id: str = "cam1", name: str = "Wintergarten") -> CameraWorker:
+def _make_worker(
+    tmp_path: Path,
+    cam_id: str = "cam1",
+    name: str = "Wintergarten",
+    recording_mode: RecordingMode = RecordingMode.POST_ONLY,
+    main_rtsp: str = "rtsp://127.0.0.1:554/live/ch00_0",
+    ptz: PTZConfig | None = None,
+) -> CameraWorker:
     cam_cfg = CameraConfig(
         id=cam_id,
         short_id="wg" if cam_id == "cam1" else "off",
         name=name,
-        main_rtsp="rtsp://127.0.0.1:554/live/ch00_0",
+        main_rtsp=main_rtsp,
         sub_rtsp="rtsp://127.0.0.1:554/live/ch00_1",
+        recording_mode=recording_mode,
+        ptz=ptz or PTZConfig(),
     )
 
     async def noop(_ev: MotionAlertEvent) -> None:
@@ -59,7 +70,7 @@ def _make_worker(tmp_path: Path, cam_id: str = "cam1", name: str = "Wintergarten
 
     return CameraWorker(
         cam_cfg=cam_cfg,
-        rec_settings=RecordingSettings(),
+        rec_settings=RecordingSettings(default_mode=recording_mode),
         ffmpeg_bin="ffmpeg",
         spool_dir=tmp_path / "spool",
         ram_dir=tmp_path / "ram",
@@ -314,3 +325,85 @@ async def test_health_monitor_emits_debounced_rtsp_warning_and_logs_filter(tmp_p
     cam_msg = bot._format_logs_message(filter_key="cam1", limit=20)
     assert "[cam1]" in cam_msg
     assert "[cam2]" not in cam_msg
+
+
+def test_probe_camera_endpoint_uses_rtsp_host_port_when_ptz_host_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probed: list[tuple[str, int]] = []
+
+    class FakeSocket:
+        def settimeout(self, _timeout: float) -> None:
+            pass
+
+        def connect(self, addr: tuple[str, int]) -> None:
+            probed.append(addr)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("stasi.camera.health.socket.socket", lambda *_args, **_kwargs: FakeSocket())
+
+    # 1. Fixed camera with default PTZConfig(host="", port=8899) must NOT probe port 8899
+    cam_fixed = _make_worker(
+        tmp_path,
+        cam_id="cam_fixed",
+        main_rtsp="rtsp://192.168.1.60:8554/live/ch00_0",
+        ptz=PTZConfig(type="none", host="", port=8899),
+    )
+    diag_fixed = probe_camera_endpoint(cam_fixed)
+    assert probed[-1] == ("192.168.1.60", 8554)
+    assert "reachable on LAN (192.168.1.60, port 8554 open)" in diag_fixed
+
+    # 2. PTZ camera with ptz.host set probes ptz.host and ptz.port
+    cam_ptz = _make_worker(
+        tmp_path,
+        cam_id="cam_ptz",
+        main_rtsp="rtsp://192.168.1.50:554/live/ch00_0",
+        ptz=PTZConfig(type="onvif_soap", host="192.168.1.51", port=8899),
+    )
+    diag_ptz = probe_camera_endpoint(cam_ptz)
+    assert probed[-1] == ("192.168.1.51", 8899)
+    assert "reachable on LAN (192.168.1.51, port 8899 open)" in diag_ptz
+
+
+@pytest.mark.asyncio
+async def test_health_monitor_retries_offline_alert_if_telegram_fails(tmp_path: Path) -> None:
+    cam = _make_worker(tmp_path)
+    now = [3000.0]
+    should_fail = [True]
+    delivered: list[CameraHealthEvent] = []
+
+    async def flaky_on_event(ev: CameraHealthEvent) -> None:
+        if should_fail[0]:
+            raise RuntimeError("Telegram temporary outage")
+        delivered.append(ev)
+
+    monitor = CameraHealthMonitor(
+        cameras={cam.id: cam},
+        settings=HealthSettings(startup_grace_seconds=60, offline_grace_seconds=60),
+        on_health_event=flaky_on_event,
+        probe_fn=lambda _c: "Camera unreachable",
+        clock=lambda: now[0],
+    )
+
+    # First check past grace fails to deliver -> alerted_offline must remain False
+    now[0] += 65.0
+    emitted1 = await monitor.check_once()
+    assert emitted1 == []
+    assert delivered == []
+    assert monitor._states[cam.id].alerted_offline is False
+
+    # Next check succeeds -> alerted_offline becomes True and alert is delivered once
+    should_fail[0] = False
+    now[0] += 30.0
+    emitted2 = await monitor.check_once()
+    assert len(emitted2) == 1
+    assert len(delivered) == 1
+    assert monitor._states[cam.id].alerted_offline is True
+
+    # Subsequent check while still offline does not duplicate
+    now[0] += 30.0
+    emitted3 = await monitor.check_once()
+    assert emitted3 == []
+    assert len(delivered) == 1

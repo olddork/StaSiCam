@@ -183,6 +183,7 @@ class OnvifSoapPTZ(PTZController):
         )
 
         # 2. Discover Media and PTZ service XAddrs
+        capabilities_ok = False
         media_url = f"{base}/onvif/media_service"
         cap_body = """
         <GetCapabilities xmlns="http://www.onvif.org/ver10/device/wsdl">
@@ -191,6 +192,7 @@ class OnvifSoapPTZ(PTZController):
         for use_wsse in auth_candidates:
             st, txt = self._post_soap(device_url, cap_body, use_wsse=use_wsse)
             if st == 200:
+                capabilities_ok = True
                 self._use_wsse = use_wsse
                 try:
                     root = ET.fromstring(txt)
@@ -209,6 +211,7 @@ class OnvifSoapPTZ(PTZController):
                 break
 
         # 3. Discover ProfileToken if not explicitly set
+        profiles_ok = False
         if not self.cfg.profile_token:
             prof_body = '<GetProfiles xmlns="http://www.onvif.org/ver10/media/wsdl"/>'
             for url in (media_url, f"{base}/onvif/media_service", f"{base}/onvif/Media"):
@@ -220,6 +223,7 @@ class OnvifSoapPTZ(PTZController):
                 ):
                     st, txt = self._post_soap(url, prof_body, use_wsse=use_wsse)
                     if st == 200:
+                        profiles_ok = True
                         self._use_wsse = use_wsse
                         try:
                             root = ET.fromstring(txt)
@@ -244,15 +248,21 @@ class OnvifSoapPTZ(PTZController):
                     self._profile_token = found_token
                     break
 
-        self._discovered = True
-        logger.info(
-            "ONVIF PTZ ready for %s: url=%s token=%s wsse=%s offset=%.1fs",
-            self.cfg.host,
-            self._ptz_url,
-            self._profile_token,
-            self._use_wsse,
-            self._clock_offset,
-        )
+        if capabilities_ok or profiles_ok:
+            self._discovered = True
+            logger.info(
+                "ONVIF PTZ ready for %s: url=%s token=%s wsse=%s offset=%.1fs",
+                self.cfg.host,
+                self._ptz_url,
+                self._profile_token,
+                self._use_wsse,
+                self._clock_offset,
+            )
+        else:
+            logger.warning(
+                "ONVIF PTZ discovery incomplete for %s (capabilities and profile calls failed); will retry",
+                self.cfg.host,
+            )
 
     def _direction_vector(self, direction: PTZDirection) -> tuple[float, float]:
         s = abs(self.cfg.speed)

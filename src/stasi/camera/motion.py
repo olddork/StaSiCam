@@ -13,7 +13,12 @@ from typing import Awaitable, Callable, Optional
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from stasi.camera.mediamtx import MediaMTXClient
-from stasi.camera.recorder import RTSP_SOCKET_TIMEOUT_US, build_rtsp_input_args, stop_ffmpeg_process
+from stasi.camera.recorder import (
+    RTSP_SOCKET_TIMEOUT_US,
+    build_rtsp_input_args,
+    redact_credentials,
+    stop_ffmpeg_process,
+)
 from stasi.config import MotionConfig, Sensitivity
 
 logger = logging.getLogger(__name__)
@@ -164,6 +169,8 @@ class MotionStreamRunner:
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
+        self._motion_tasks: set[asyncio.Task[None]] = set()
+        self._dispatching_motion: bool = False
         self.online = False
         self.last_frame_ts: float = 0.0
         self.last_error: str = ""
@@ -223,6 +230,20 @@ class MotionStreamRunner:
             self._stop_event.clear()
             self._task = asyncio.create_task(self._run_loop(), name=f"motion-{self.cam_id}")
 
+    def _on_motion_task_done(self, task: asyncio.Task[None]) -> None:
+        self._motion_tasks.discard(task)
+        self._dispatching_motion = False
+
+    async def _dispatch_motion(self, result: MotionResult) -> None:
+        try:
+            await self.on_motion(result)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("[%s] Error in motion callback", self.cam_id)
+        finally:
+            self._dispatching_motion = False
+
     async def stop(self) -> None:
         self._stop_event.set()
         await stop_ffmpeg_process(self._proc, timeout=3.0)
@@ -233,6 +254,13 @@ class MotionStreamRunner:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        if self._motion_tasks:
+            pending = list(self._motion_tasks)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._motion_tasks.clear()
+        self._dispatching_motion = False
         self._set_online(False)
 
     def _set_online(self, state: bool) -> None:
@@ -339,6 +367,7 @@ class MotionStreamRunner:
             eof_reached = False
             started_ts = time.time()
             err_txt = ""
+            self._wake_event.clear()
             try:
                 self._proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -375,17 +404,20 @@ class MotionStreamRunner:
                         continue
 
                     result = self.detector.process_raw_frame(raw, now=self.last_frame_ts)
-                    if result.triggered or result.sustained:
-                        try:
-                            await self.on_motion(result)
-                        except Exception:
-                            logger.exception("[%s] Error in motion callback", self.cam_id)
+                    if (result.triggered or result.sustained) and not self._dispatching_motion:
+                        self._dispatching_motion = True
+                        motion_task = asyncio.create_task(
+                            self._dispatch_motion(result),
+                            name=f"motion-cb-{self.cam_id}",
+                        )
+                        self._motion_tasks.add(motion_task)
+                        motion_task.add_done_callback(self._on_motion_task_done)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                err_txt = str(exc)
+                err_txt = redact_credentials(str(exc))
                 self.last_error = err_txt
-                logger.warning("[%s] Motion stream error: %s", self.cam_id, exc)
+                logger.warning("[%s] Motion stream error: %s", self.cam_id, err_txt)
             finally:
                 if self._stop_event.is_set() or (time.time() - self.last_frame_ts) > 12.0:
                     self._set_online(False)
@@ -407,7 +439,9 @@ class MotionStreamRunner:
                     if self._proc.stderr:
                         try:
                             stderr_bytes = await asyncio.wait_for(self._proc.stderr.read(), timeout=0.5)
-                            decoded = stderr_bytes.decode("utf-8", errors="replace").strip()
+                            decoded = redact_credentials(
+                                stderr_bytes.decode("utf-8", errors="replace").strip()
+                            )
                             if decoded:
                                 err_txt = decoded[-240:]
                                 self.last_error = err_txt
@@ -459,7 +493,6 @@ class MotionStreamRunner:
                         except Exception:
                             pass
                     backoff = min(75.0, backoff * 1.6)
-                self._wake_event.clear()
                 stop_wait = asyncio.create_task(self._stop_event.wait())
                 wake_wait = asyncio.create_task(self._wake_event.wait())
                 try:
@@ -469,8 +502,10 @@ class MotionStreamRunner:
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if wake_wait in done and not self._stop_event.is_set():
+                        self._wake_event.clear()
                         backoff = 2.0
                         logger.info("[%s] Waking motion substream reconnect immediately", self.cam_id)
                 finally:
                     stop_wait.cancel()
                     wake_wait.cancel()
+                    await asyncio.gather(stop_wait, wake_wait, return_exceptions=True)

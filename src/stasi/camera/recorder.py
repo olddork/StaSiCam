@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import random
+import re
 import shutil
 import signal
 import tempfile
@@ -36,6 +37,14 @@ PROXY_ON_DEMAND_TCP_MAX_CLIP_SECONDS = 52
 # Repairs budget IPC firmware that transmits every 640-byte 16 kHz G.711 A-law packet twice back-to-back
 # AND restores true 16 kHz after MediaMTX's RFC 3551 rewrite (static PT 8 -> PCMA/8000)
 AUDIO_DEDUP_PCMA_16K_FILTER = "aselect='not(mod(n,2))',asetrate=16000,asetpts=N/SR/TB"
+CREDENTIAL_URL_RE = re.compile(r"://[^/\s?#'\"]+@")
+
+
+def redact_credentials(text: str) -> str:
+    """Redacts URL credentials (`://user:pass@`) before logging or storing error text."""
+    if not text:
+        return ""
+    return CREDENTIAL_URL_RE.sub("://***:***@", text)
 
 
 def build_rtsp_input_args(transport: str = "udp", timeout_us: str = RTSP_SOCKET_TIMEOUT_US) -> list[str]:
@@ -200,7 +209,7 @@ async def _run_ffmpeg(cmd: list[str], timeout: float) -> tuple[int, str]:
     )
     try:
         _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        return proc.returncode or 0, stderr.decode("utf-8", errors="replace")
+        return proc.returncode or 0, redact_credentials(stderr.decode("utf-8", errors="replace"))
     except asyncio.TimeoutError:
         # Send SIGINT first so ffmpeg transmits RTSP TEARDOWN instead of stranding a camera slot
         await stop_ffmpeg_process(proc, timeout=2.5)
@@ -258,7 +267,7 @@ class CameraRecorder:
     def _notify_error(self, detail: str) -> None:
         if self.on_error:
             try:
-                self.on_error(detail)
+                self.on_error(redact_credentials(detail))
             except Exception:
                 pass
 
@@ -594,7 +603,7 @@ class CameraRecorder:
                     self.last_error = ""
 
                 if not self._stop_bg.is_set() and not stalled:
-                    err_txt = stderr_bytes.decode("utf-8", errors="replace").strip()
+                    err_txt = redact_credentials(stderr_bytes.decode("utf-8", errors="replace").strip())
                     benign_err = _is_benign_decode_stderr(err_txt)
                     if err_txt and not (rc_val := self._bg_proc.returncode) == 0:
                         self.last_error = err_txt[-240:]
@@ -646,9 +655,10 @@ class CameraRecorder:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.last_error = str(exc)
-                logger.warning("[%s] Background recorder error: %s", self.cam.id, exc)
-                self._notify_error(str(exc))
+                safe_exc = redact_credentials(str(exc))
+                self.last_error = safe_exc
+                logger.warning("[%s] Background recorder error: %s", self.cam.id, safe_exc)
+                self._notify_error(safe_exc)
             finally:
                 await self._terminate_proc(self._bg_proc)
                 self._bg_proc = None
@@ -824,7 +834,7 @@ class CameraRecorder:
             try:
                 await self._wait_proxy_ready_for_capture("main" if idx == 0 else "sub", max_wait=6.0)
             except RuntimeError as exc:
-                last_err = str(exc)
+                last_err = redact_credentials(str(exc))
                 break
             cmd = [
                 self.ffmpeg_bin,
@@ -856,7 +866,7 @@ class CameraRecorder:
             if snap is not None:
                 return snap
 
-        raise RuntimeError(f"[{self.cam.id}] Snapshot failed: {last_err}")
+        raise RuntimeError(f"[{self.cam.id}] Snapshot failed: {redact_credentials(last_err)}")
 
     async def start_post_only_event(
         self,
@@ -972,7 +982,7 @@ class CameraRecorder:
             elif proc.stderr:
                 try:
                     raw_err = await asyncio.wait_for(proc.stderr.read(), timeout=1.0)
-                    err_txt = raw_err.decode("utf-8", errors="replace").strip()
+                    err_txt = redact_credentials(raw_err.decode("utf-8", errors="replace").strip())
                 except Exception:
                     pass
             self._last_direct_rtsp_close_ts = time.monotonic()
@@ -981,7 +991,9 @@ class CameraRecorder:
                 clip_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            raise RuntimeError(f"[{self.cam.id}] Snapshot failed: {err_txt or f'rc={proc.returncode}'}")
+            raise RuntimeError(
+                f"[{self.cam.id}] Snapshot failed: {redact_credentials(err_txt) or f'rc={proc.returncode}'}"
+            )
 
         clip_start_ts = time.time()
         self.last_clip_truncated = False
@@ -1021,11 +1033,11 @@ class CameraRecorder:
                         except Exception:
                             pass
                     rc = 0 if proc.returncode == 0 else (proc.returncode if proc.returncode is not None else -1)
-                    err = stderr_bytes.decode("utf-8", errors="replace").strip()
+                    err = redact_credentials(stderr_bytes.decode("utf-8", errors="replace").strip())
                 else:
                     _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=max_dur + 20.0)
                     rc = proc.returncode or 0
-                    err = stderr_bytes.decode("utf-8", errors="replace").strip()
+                    err = redact_credentials(stderr_bytes.decode("utf-8", errors="replace").strip())
             except asyncio.TimeoutError:
                 await stop_ffmpeg_process(proc, timeout=2.5)
                 rc = -1
@@ -1067,7 +1079,9 @@ class CameraRecorder:
                         clip_path.name,
                     )
                 return clip_path
-            raise RuntimeError(f"[{self.cam.id}] Direct clip recording failed: {err or f'rc={rc}'}")
+            raise RuntimeError(
+                f"[{self.cam.id}] Direct clip recording failed: {redact_credentials(err) or f'rc={rc}'}"
+            )
 
         return _finish_clip
 
@@ -1103,7 +1117,7 @@ class CameraRecorder:
             try:
                 await self._wait_proxy_ready_for_capture("main" if idx == 0 else "sub", max_wait=6.0)
             except RuntimeError as exc:
-                last_err = str(exc)
+                last_err = redact_credentials(str(exc))
                 break
             cmd = [
                 self.ffmpeg_bin,
@@ -1177,7 +1191,7 @@ class CameraRecorder:
                         except Exception:
                             pass
                     rc = 0 if proc.returncode == 0 else (proc.returncode if proc.returncode is not None else -1)
-                    err = stderr_bytes.decode("utf-8", errors="replace").strip()
+                    err = redact_credentials(stderr_bytes.decode("utf-8", errors="replace").strip())
                 except asyncio.CancelledError:
                     await _stop_ffmpeg_gracefully(proc, timeout=2.5)
                     raise
@@ -1192,7 +1206,7 @@ class CameraRecorder:
             last_err = err
             if _is_rtsp_server_rejection(err):
                 break
-        raise RuntimeError(f"[{self.cam.id}] Direct clip recording failed: {last_err}")
+        raise RuntimeError(f"[{self.cam.id}] Direct clip recording failed: {redact_credentials(last_err)}")
 
     async def record_manual_or_direct_clip(self, output_path: Path, duration_seconds: int) -> Path:
         """Records an on-demand clip using the RAM ring when active (avoids 3rd RTSP stream), else direct."""
