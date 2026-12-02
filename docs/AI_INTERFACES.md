@@ -196,12 +196,12 @@ All Telegram UI lives in `src/stasi/bot/telegram_bot.py`:
   - Capture: `async take_snapshot(kind="manual") -> Path`, `async record_manual_clip(duration_seconds=None) -> Path`.
 - `MotionAlertEvent(cam_id, cam_name, timestamp, changed_percent, snapshot_path, clip_task: asyncio.Task[Optional[Path]], short_id="")`.
 - `FrameMotionDetector` (`motion.py`): `reset()`, `process_raw_frame(raw_bytes: bytes, now=None) -> MotionResult(triggered, changed_percent, timestamp, sustained)`.
-- `MotionStreamRunner` (`motion.py`): `start()`, `async stop()`, `wake_reconnect()`, `set_sensitivity(Sensitivity)`, `reset_background()`, `suppress_for(seconds: float)` (invokes `on_motion` when `triggered or sustained`; `CameraWorker` only starts alerts on `triggered`, uses `sustained` to extend `_active_motion_ts`, measures `cooldown_seconds` from clip end, and applies escalating `60s -> 300s` backoff on RTSP capture failure).
+- `MotionStreamRunner` (`motion.py`): `start()`, `async stop()`, `wake_reconnect()`, `set_sensitivity(Sensitivity)`, `suppress_for(seconds: float)` (invokes `on_motion` when `triggered or sustained`; `CameraWorker` only starts alerts on `triggered`, uses `sustained` to extend `_active_motion_ts`, measures `cooldown_seconds` from clip end, and applies escalating `60s -> 300s` backoff on RTSP capture failure).
 - `CameraRecorder` (`recorder.py`):
   - `mode` property, `is_ring_fresh(max_age_seconds=20.0) -> bool`, `async start(mode=None)`, `async set_mode(RecordingMode)`, `async stop()`.
   - `async capture_snapshot(output_path, prefer_ring=True) -> Path`.
   - `async start_post_only_event(snap_path, clip_path, duration_seconds=None, max_duration_seconds=None, last_motion_ts_fn=None) -> Callable[[], Awaitable[Path]]` (single-session dual-output; stops cleanly via a single `SIGINT` with `-nostdin` once `post_seconds` of quiet elapses or `max_clip_seconds` hits).
-  - `async record_direct_clip(output_path, duration_seconds, max_duration_seconds=None, last_motion_ts_fn=None) -> Path`.
+  - `async record_direct_clip(output_path, duration_seconds, max_duration_seconds=None, last_motion_ts_fn=None) -> Path` (resets `last_clip_truncated`, supports dynamic-stop polling, and flags premature stream EOFs).
   - `async record_manual_or_direct_clip(output_path, duration_seconds) -> Path` (in `pre_post`/`continuous`, skips stale pre-segments and trims concat cleanly via `-t <duration_seconds>`).
   - `async record_motion_clip(output_path, last_motion_ts_fn=None) -> Path`.
   - Helpers & constants: `build_rtsp_input_args(transport="udp", timeout_us="20000000") -> list[str]`, `async stop_ffmpeg_process(proc, timeout=3.0)`, `prune_continuous_recordings(continuous_root, max_gb) -> int`, `PROXY_ON_DEMAND_TCP_MAX_CLIP_SECONDS = 52`, `AUDIO_DEDUP_PCMA_16K_FILTER = "aselect='not(mod(n,2))',asetrate=16000,asetpts=N/SR/TB"`.
@@ -213,7 +213,7 @@ All Telegram UI lives in `src/stasi/bot/telegram_bot.py`:
   - `async ensure_path_configured(cam_id, target, main_rtsp, sub_rtsp, main_on_demand=True) -> str`
   - `async wait_until_path_ready(cam_id, target, main_rtsp, sub_rtsp, stop_event=None, wake_event=None, max_wait_seconds=12.0, poll_interval=1.0, main_on_demand=False) -> tuple[str, float, bool]`.
 - `CameraHealthMonitor` (`health.py`):
-  - `start()`, `async stop()`, `async check_once() -> list[CameraHealthEvent]`, `offline_duration_seconds(cam_id) -> Optional[float]`.
+  - `start()`, `async stop()`, `async check_once() -> list[CameraHealthEvent]`.
   - `probe_camera_endpoint(cam: CameraWorker, timeout=3.0) -> str`.
 
 ### `stasi.ptz`
@@ -286,9 +286,11 @@ uv run pytest
 
 | Test File | What It Verifies |
 | --- | --- |
+| `tests/test_app.py` | Boot-failure `shutdown()` cleanup, continuous pruner error resilience, secondary mirror backend. |
 | `tests/test_config.py` | Example YAML + `.env` expansion, `short_id` derivation, `RuntimeStateStore` round-trip. |
+| `tests/test_gdrive.py` | Drive OAuth refresh, folder caching, resumable uploads, error handling. |
 | `tests/test_motion.py` | Static scene silence, post-warmup trigger, exclusion zone masking, PTZ background reset. |
-| `tests/test_recorder.py` | Stale ring rejection, post-segment fallback, pre+post concat, manual clip exact `-t` trimming, `audio_fix` modes, continuous flush + pruning, UDP/TCP flags, ring-first manual snapshot. |
+| `tests/test_recorder.py` | Stale ring rejection, post-segment fallback, pre+post concat, manual clip exact `-t` trimming, `audio_fix` modes, continuous flush + pruning, UDP/TCP flags, ring-first manual snapshot, premature EOF detection (`start_post_only_event` & `record_direct_clip`). |
 | `tests/test_mediamtx.py` | Hybrid MediaMTX TCP-main/UDP-sub path modes, `bytesReceived > 0` zombie-slot guard, missing-path recovery, 52s clip cap, benign decode stderr filtering, upstream drop deduplication, and clean EOF child reaping. |
 | `tests/test_health.py` | Grace periods (startup + runtime), single offline alert + recovery alert, Telegram health message formatting. |
 | `tests/test_ptz.py` | `PTZ_REGISTRY` factory, WS-Security Digest header generation, direction vectors + pan/tilt inversion. |
