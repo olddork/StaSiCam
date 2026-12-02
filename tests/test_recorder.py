@@ -767,3 +767,78 @@ async def test_manual_clip_in_pre_post_skips_past_pre_segment_and_trims_to_reque
     assert concat_arg.startswith("concat:")
     parts = concat_arg[len("concat:") :].split("|")
     assert len(parts) == 3
+
+
+@pytest.mark.asyncio
+async def test_mode_switch_flushes_leaving_continuous_and_not_entering_continuous(
+    tmp_path: Path,
+) -> None:
+    rec = _make_recorder(tmp_path)
+    flush_calls: list[bool] = []
+
+    async def fake_flush(force: bool = False):
+        flush_calls.append(force)
+        return None
+
+    async def fake_bg_loop(_mode: RecordingMode) -> None:
+        await rec._stop_bg.wait()
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(rec, "_flush_continuous_batch", fake_flush)
+        mp.setattr(rec, "_background_loop", fake_bg_loop)
+
+        # Start in PRE_POST, then switch into CONTINUOUS -> must NOT flush PRE_POST ring
+        await rec.start(RecordingMode.PRE_POST)
+        await rec.start(RecordingMode.CONTINUOUS)
+        assert flush_calls == []
+
+        # Switch away from CONTINUOUS -> POST_ONLY -> MUST flush continuous footage
+        await rec.start(RecordingMode.POST_ONLY)
+        assert flush_calls == [True]
+
+        # Re-enter CONTINUOUS and switch to PRE_POST -> MUST flush continuous footage
+        await rec.start(RecordingMode.CONTINUOUS)
+        assert flush_calls == [True]
+        await rec.start(RecordingMode.PRE_POST)
+        assert flush_calls == [True, True]
+
+        await rec.stop()
+
+
+def test_ring_prune_cap_scales_with_ring_segment_seconds(tmp_path: Path) -> None:
+    cam = CameraConfig(
+        id="cam1",
+        short_id="wg",
+        name="Wintergarten",
+        main_rtsp="rtsp://127.0.0.1/main",
+        sub_rtsp="rtsp://127.0.0.1/sub",
+    )
+    # 100s / 1s * 2 = 200 (distinct from the old hardcoded /2 == 100 -> max 120)
+    rec = CameraRecorder(
+        cam=cam,
+        rec_settings=RecordingSettings(
+            default_mode=RecordingMode.CONTINUOUS,
+            ring_segment_seconds=1,
+            continuous_segment_seconds=100,
+        ),
+        ffmpeg_bin="ffmpeg",
+        ram_dir=tmp_path / "ram",
+        continuous_dir=tmp_path / "continuous",
+    )
+    now = 10_000.0
+    old_mtime = now - 500.0  # Older than keep_window
+
+    # 180 unarchived segments < cap of 200 -> all preserved
+    for idx in range(1, 181):
+        _write_seg(rec.ring_dir, f"seg_6000_{idx:06d}.ts", old_mtime + idx * 0.01)
+    rec._prune_ring_segments(RecordingMode.CONTINUOUS, now=now)
+    assert len(list(rec.ring_dir.glob("seg_*.ts"))) == 180
+
+    # Add 30 more (210 total) -> oldest 10 pruned, newest 200 kept
+    for idx in range(181, 211):
+        _write_seg(rec.ring_dir, f"seg_6000_{idx:06d}.ts", old_mtime + idx * 0.01)
+    rec._prune_ring_segments(RecordingMode.CONTINUOUS, now=now)
+    remaining = sorted(p.name for p in rec.ring_dir.glob("seg_*.ts"))
+    assert len(remaining) == 200
+    assert remaining[0] == "seg_6000_000011.ts"
+    assert remaining[-1] == "seg_6000_000210.ts"

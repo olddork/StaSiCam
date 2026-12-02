@@ -46,7 +46,7 @@ async def test_mediamtx_hybrid_post_only_uses_ondemand_tcp_main_and_persistent_u
     await client.ensure_camera_paths("cam1", "rtsp://cam/main", "rtsp://cam/sub", main_on_demand=True)
     assert upserted["cam1_main"]["rtspTransport"] == "tcp"
     assert upserted["cam1_main"]["sourceOnDemand"] is True
-    assert upserted["cam1_main"]["sourceOnDemandCloseAfter"] == "2s"
+    assert upserted["cam1_main"]["sourceOnDemandCloseAfter"] == "10s"
     assert upserted["cam1_sub"]["rtspTransport"] == "udp"
     assert upserted["cam1_sub"]["sourceOnDemand"] is False
 

@@ -98,7 +98,7 @@ class MediaMTXClient:
         }
         if on_demand:
             payload["sourceOnDemandStartTimeout"] = "10s"
-            payload["sourceOnDemandCloseAfter"] = "2s"
+            payload["sourceOnDemandCloseAfter"] = "10s"
 
         status, body = self._request_sync(
             "PATCH", f"/v3/config/paths/patch/{encoded}", payload=payload
@@ -139,7 +139,7 @@ class MediaMTXClient:
           without 60s/110s TCP drops or 2-slot collisions.
         - On dual-stream cameras, `<cam_id>_main` ALWAYS pulls upstream over TCP so large 2K H.264 keyframes
           never suffer Wi-Fi UDP packet loss / frame smearing:
-            * `main_on_demand=True` (`post_only`): opens TCP only during clips (`sourceOnDemandCloseAfter=2s`),
+            * `main_on_demand=True` (`post_only`): opens TCP only during clips (`sourceOnDemandCloseAfter=10s`),
               leaving camera Slot #2 free when idle and avoiding 60s/110s TCP resets altogether.
             * `main_on_demand=False` (`pre_post` / `continuous`): keeps persistent TCP for the RAM ring
               while `<cam_id>_sub` remains isolated on 24/7 UDP.

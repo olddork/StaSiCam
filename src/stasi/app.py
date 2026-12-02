@@ -36,7 +36,7 @@ class StaSiApp:
         self.data_dir = config.resolve_path(config.app.data_dir)
         self.spool_dir = self.data_dir / "spool"
         self.continuous_dir = self.data_dir / "continuous"
-        self.ram_dir = config.app.resolved_ram_buffer_dir()
+        self.ram_dir = config.resolve_path(config.app.resolved_ram_buffer_dir())
 
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.spool_dir.mkdir(parents=True, exist_ok=True)
@@ -47,7 +47,7 @@ class StaSiApp:
 
         backend = self._build_primary_backend()
         mirror: Optional[StorageBackend] = None
-        if config.storage.mirror_dir:
+        if config.storage.mirror_dir and config.storage.backend != "local_copy":
             mirror = LocalCopyStorage(config.resolve_path(config.storage.mirror_dir))
 
         self.upload_queue = UploadQueueManager(
@@ -142,20 +142,21 @@ class StaSiApp:
                 pass
 
         logger.info("Starting StaSi with %d enabled camera(s)", len(self.cameras))
-        self.upload_queue.start()
-        self._pruner_task = asyncio.create_task(
-            self._continuous_pruner_loop(), name="continuous-pruner"
-        )
-        for cam in self.cameras.values():
-            await cam.start()
-
-        await self.bot.start()
-        self.health_monitor.start()
-
         try:
-            await self._stop_event.wait()
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            pass
+            self.upload_queue.start()
+            self._pruner_task = asyncio.create_task(
+                self._continuous_pruner_loop(), name="continuous-pruner"
+            )
+            for cam in self.cameras.values():
+                await cam.start()
+
+            await self.bot.start()
+            self.health_monitor.start()
+
+            try:
+                await self._stop_event.wait()
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                pass
         finally:
             await self.shutdown()
 

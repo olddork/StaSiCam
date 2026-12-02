@@ -304,9 +304,10 @@ class CameraRecorder:
 
     async def start(self, mode: Optional[RecordingMode] = None) -> None:
         async with self._mode_lock:
+            prev_mode = self._mode
             if mode is not None:
                 self._mode = mode
-            await self._stop_background_locked()
+            await self._stop_background_locked(prev_mode)
             if self._mode in (RecordingMode.PRE_POST, RecordingMode.CONTINUOUS):
                 self._stop_bg.clear()
                 self._last_continuous_flush_ts = time.time()
@@ -358,8 +359,9 @@ class CameraRecorder:
     async def _terminate_proc(self, proc: Optional[asyncio.subprocess.Process]) -> None:
         await stop_ffmpeg_process(proc, timeout=3.0)
 
-    async def _stop_background_locked(self) -> None:
-        was_continuous = self._mode == RecordingMode.CONTINUOUS
+    async def _stop_background_locked(self, prev_mode: Optional[RecordingMode] = None) -> None:
+        effective_mode = self._mode if prev_mode is None else prev_mode
+        was_continuous = effective_mode == RecordingMode.CONTINUOUS
         self._stop_bg.set()
         await self._terminate_proc(self._bg_proc)
         self._bg_proc = None
@@ -423,7 +425,8 @@ class CameraRecorder:
         keep_window = max(60.0, float(self.settings.pre_seconds + self.settings.post_seconds + 30))
         completed = self._sorted_completed_segments()
         # Safety cap on RAM ring in case continuous archival ever falls behind
-        max_unarchived = max(120, math.ceil((self.settings.continuous_segment_seconds * 2) / 2))
+        seg_sec = max(1, self.settings.ring_segment_seconds)
+        max_unarchived = max(120, math.ceil(self.settings.continuous_segment_seconds / seg_sec) * 2)
 
         for idx, (mtime, path) in enumerate(completed):
             age = now_ts - mtime
