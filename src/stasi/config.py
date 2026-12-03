@@ -212,7 +212,7 @@ class CameraConfig:
     id: str
     name: str
     main_rtsp: str
-    sub_rtsp: str
+    sub_rtsp: str = ""
     short_id: str = ""
     enabled: bool = True
     recording_mode: Optional[RecordingMode] = None
@@ -221,6 +221,12 @@ class CameraConfig:
     armed: bool = True
     motion: MotionConfig = field(default_factory=MotionConfig)
     ptz: PTZConfig = field(default_factory=PTZConfig)
+
+    @property
+    def has_substream(self) -> bool:
+        """True only when sub_rtsp is non-empty and distinct from main_rtsp."""
+        sub = (self.sub_rtsp or "").strip()
+        return bool(sub) and sub != (self.main_rtsp or "").strip()
 
 
 def normalize_short_id(raw: str) -> str:
@@ -474,13 +480,14 @@ def load_config(
                     f"Unsupported audio_fix for {cam_id}: {cam_audio_fix!r} (expected one of {VALID_AUDIO_FIXES})"
                 )
 
+        raw_sub = item.get("sub_rtsp")
         cameras.append(
             CameraConfig(
                 id=cam_id,
                 name=cam_name,
                 short_id=short_id,
-                main_rtsp=str(item["main_rtsp"]),
-                sub_rtsp=str(item.get("sub_rtsp") or item["main_rtsp"]),
+                main_rtsp=str(item["main_rtsp"]).strip(),
+                sub_rtsp=str(raw_sub).strip() if raw_sub is not None else "",
                 enabled=bool(item.get("enabled", True)),
                 recording_mode=rec_mode,
                 rtsp_transport=cam_transport,

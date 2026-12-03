@@ -9,7 +9,8 @@ cameras:
     enabled: true
     # Main HD stream (used for snapshots & -c copy clip recording)
     main_rtsp: "rtsp://${CAM_USER}:${CAM_PASS}@192.168.178.51:554/live/ch00_0"
-    # Low-res substream (used for low-CPU 2 FPS motion detection)
+    # Optional low-res substream (used for low-CPU 2 FPS motion detection).
+    # Omit or set to null for single-stream cameras — MediaMTX proxy will pull main_rtsp once over TCP and fan it out.
     sub_rtsp: "rtsp://${CAM_USER}:${CAM_PASS}@192.168.178.51:554/live/ch00_1"
     # Optional override: "pre_post", "post_only", or "continuous" (defaults to config.yaml)
     recording_mode: null
@@ -93,6 +94,7 @@ cameras:
     name: "Entrance"
     enabled: false
     main_rtsp: "rtsp://${CAM_USER}:${CAM_PASS}@192.168.178.53:554/live/ch00_0"
+    # Optional: omit sub_rtsp (or set to null) if the camera only exposes a single RTSP stream
     sub_rtsp: "rtsp://${CAM_USER}:${CAM_PASS}@192.168.178.53:554/live/ch00_1"
     recording_mode: null
     armed: true

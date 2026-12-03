@@ -9,6 +9,7 @@ from stasi.camera.worker import RESERVED_SHORT_IDS as WORKER_RESERVED_SHORT_IDS
 from stasi.config import (
     MIN_PTZ_SETTLE_SECONDS,
     RESERVED_SHORT_IDS,
+    CameraConfig,
     RecordingMode,
     RuntimeStateStore,
     Sensitivity,
@@ -180,3 +181,69 @@ def test_reserved_short_ids_unified_and_ptz_settle_minimum(tmp_path: Path) -> No
     )
     cfg = load_config(cfg_dir / "config.yaml", cfg_dir / "cameras.yaml", env_path=None)
     assert cfg.cameras[0].motion.ptz_settle_seconds == MIN_PTZ_SETTLE_SECONDS
+
+
+def test_camera_config_has_substream_and_optional_yaml_loading(tmp_path: Path) -> None:
+    # Direct CameraConfig property checks: omitted, blank, identical (with whitespace), distinct
+    cam_omitted = CameraConfig(id="c1", name="C1", main_rtsp="rtsp://127.0.0.1/main")
+    assert cam_omitted.sub_rtsp == ""
+    assert cam_omitted.has_substream is False
+
+    cam_blank = CameraConfig(id="c2", name="C2", main_rtsp="rtsp://127.0.0.1/main", sub_rtsp="   ")
+    assert cam_blank.has_substream is False
+
+    cam_same = CameraConfig(
+        id="c3",
+        name="C3",
+        main_rtsp="rtsp://127.0.0.1/main",
+        sub_rtsp=" rtsp://127.0.0.1/main ",
+    )
+    assert cam_same.has_substream is False
+
+    cam_distinct = CameraConfig(
+        id="c4",
+        name="C4",
+        main_rtsp="rtsp://127.0.0.1/main",
+        sub_rtsp="rtsp://127.0.0.1/sub",
+    )
+    assert cam_distinct.has_substream is True
+
+    # YAML loading checks: omitted, null, blank, identical, distinct
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.yaml").write_text("app:\n  data_dir: ./data\n", encoding="utf-8")
+    (cfg_dir / "cameras.yaml").write_text(
+        "cameras:\n"
+        "  - id: cam_omitted\n"
+        "    name: Omitted\n"
+        "    main_rtsp: rtsp://127.0.0.1/m1\n"
+        "  - id: cam_null\n"
+        "    name: NullSub\n"
+        "    main_rtsp: rtsp://127.0.0.1/m2\n"
+        "    sub_rtsp: null\n"
+        "  - id: cam_blank\n"
+        "    name: BlankSub\n"
+        "    main_rtsp: rtsp://127.0.0.1/m3\n"
+        "    sub_rtsp: '   '\n"
+        "  - id: cam_same\n"
+        "    name: SameSub\n"
+        "    main_rtsp: rtsp://127.0.0.1/m4\n"
+        "    sub_rtsp: rtsp://127.0.0.1/m4\n"
+        "  - id: cam_dual\n"
+        "    name: Dual\n"
+        "    main_rtsp: rtsp://127.0.0.1/m5\n"
+        "    sub_rtsp: rtsp://127.0.0.1/s5\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_dir / "config.yaml", cfg_dir / "cameras.yaml", env_path=None)
+    by_id = {c.id: c for c in cfg.cameras}
+
+    assert by_id["cam_omitted"].sub_rtsp == ""
+    assert by_id["cam_omitted"].has_substream is False
+    assert by_id["cam_null"].sub_rtsp == ""
+    assert by_id["cam_null"].has_substream is False
+    assert by_id["cam_blank"].sub_rtsp == ""
+    assert by_id["cam_blank"].has_substream is False
+    assert by_id["cam_same"].has_substream is False
+    assert by_id["cam_dual"].sub_rtsp == "rtsp://127.0.0.1/s5"
+    assert by_id["cam_dual"].has_substream is True

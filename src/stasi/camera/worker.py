@@ -119,6 +119,7 @@ class CameraWorker:
         self._last_upstream_drop_ts: float = 0.0
         self._upstream_drop_active: bool = False
 
+        direct_sub = self._direct_motion_rtsp
         self.ptz: PTZController = create_ptz_controller(cam_cfg.ptz)
         self.recorder = CameraRecorder(
             cam=cam_cfg,
@@ -128,6 +129,8 @@ class CameraWorker:
             continuous_dir=continuous_dir,
             rtsp_transport=self.rtsp_transport,
             on_error=self.record_rtsp_error,
+            main_rtsp=cam_cfg.main_rtsp,
+            sub_rtsp=direct_sub,
             mediamtx=self.mediamtx,
             on_upstream_drop=self.record_proxy_upstream_drop,
         )
@@ -136,7 +139,7 @@ class CameraWorker:
 
         self.motion_runner = MotionStreamRunner(
             cam_id=cam_cfg.id,
-            rtsp_url=cam_cfg.sub_rtsp,
+            rtsp_url=direct_sub,
             motion_cfg=cam_cfg.motion,
             ffmpeg_bin=ffmpeg_bin,
             on_motion=self._handle_motion_frame,
@@ -145,9 +148,10 @@ class CameraWorker:
             on_error=self.record_rtsp_error,
             mediamtx=self.mediamtx,
             raw_main_rtsp=cam_cfg.main_rtsp,
-            raw_sub_rtsp=cam_cfg.sub_rtsp,
+            raw_sub_rtsp=direct_sub,
             on_upstream_drop=self.record_proxy_upstream_drop,
-            is_main_on_demand_fn=lambda: self.recording_mode == RecordingMode.POST_ONLY,
+            is_main_on_demand_fn=lambda: self.cfg.has_substream
+            and self.recording_mode == RecordingMode.POST_ONLY,
         )
 
         self._last_alert_ts: float = 0.0
@@ -165,6 +169,11 @@ class CameraWorker:
     @property
     def id(self) -> str:
         return self.cfg.id
+
+    @property
+    def _direct_motion_rtsp(self) -> str:
+        """Direct RTSP URL for motion/fallback when not using MediaMTX proxy."""
+        return self.cfg.sub_rtsp if self.cfg.has_substream else self.cfg.main_rtsp
 
     @property
     def name(self) -> str:
@@ -217,8 +226,11 @@ class CameraWorker:
                     p_main, p_sub = await self.mediamtx.ensure_camera_paths(
                         self.id,
                         self.cfg.main_rtsp,
-                        self.cfg.sub_rtsp,
-                        main_on_demand=(self._initial_mode == RecordingMode.POST_ONLY),
+                        self.cfg.sub_rtsp if self.cfg.has_substream else "",
+                        main_on_demand=(
+                            self.cfg.has_substream and self._initial_mode == RecordingMode.POST_ONLY
+                        ),
+                        has_substream=self.cfg.has_substream,
                     )
                     self.recorder.main_rtsp = p_main
                     self.recorder.sub_rtsp = p_sub
@@ -229,15 +241,20 @@ class CameraWorker:
                         self.id,
                         redact_credentials(str(exc)),
                     )
+                    direct_sub = self._direct_motion_rtsp
                     self.rtsp_transport = "udp"
                     self.recorder.main_rtsp = self.cfg.main_rtsp
-                    self.recorder.sub_rtsp = self.cfg.sub_rtsp
+                    self.recorder.sub_rtsp = direct_sub
                     self.recorder.rtsp_transport = "udp"
-                    self.motion_runner.rtsp_url = self.cfg.sub_rtsp
+                    self.motion_runner.rtsp_url = direct_sub
                     self.motion_runner.rtsp_transport = "udp"
             else:
+                direct_sub = self._direct_motion_rtsp
                 self.rtsp_transport = "udp"
+                self.recorder.main_rtsp = self.cfg.main_rtsp
+                self.recorder.sub_rtsp = direct_sub
                 self.recorder.rtsp_transport = "udp"
+                self.motion_runner.rtsp_url = direct_sub
                 self.motion_runner.rtsp_transport = "udp"
         elif self.mediamtx and self.mediamtx.enabled:
             # Ensure MediaMTX is not holding slots on a camera configured for direct UDP/TCP
@@ -302,20 +319,29 @@ class CameraWorker:
 
     async def set_recording_mode(self, mode: RecordingMode) -> None:
         if self.rtsp_transport == "proxy" and self.mediamtx and self.mediamtx.enabled:
+            proxy_sub = self.cfg.sub_rtsp if self.cfg.has_substream else ""
             if mode == RecordingMode.POST_ONLY:
-                # Stop continuous/pre_post reader first, then switch MediaMTX main path to on-demand TCP
+                # Stop continuous/pre_post reader first, then switch MediaMTX main path to on-demand TCP (dual-stream)
                 await self.recorder.set_mode(mode)
                 try:
                     await self.mediamtx.ensure_camera_paths(
-                        self.id, self.cfg.main_rtsp, self.cfg.sub_rtsp, main_on_demand=True
+                        self.id,
+                        self.cfg.main_rtsp,
+                        proxy_sub,
+                        main_on_demand=self.cfg.has_substream,
+                        has_substream=self.cfg.has_substream,
                     )
                 except Exception as exc:
                     logger.warning("[%s] Failed updating MediaMTX path for post_only: %s", self.id, exc)
             else:
-                # Switch MediaMTX main path to persistent 24/7 TCP (sub stays 24/7 UDP) before starting ring recorder
+                # Switch MediaMTX main path to persistent 24/7 TCP (sub stays 24/7 UDP if present) before starting ring recorder
                 try:
                     await self.mediamtx.ensure_camera_paths(
-                        self.id, self.cfg.main_rtsp, self.cfg.sub_rtsp, main_on_demand=False
+                        self.id,
+                        self.cfg.main_rtsp,
+                        proxy_sub,
+                        main_on_demand=False,
+                        has_substream=self.cfg.has_substream,
                     )
                 except Exception as exc:
                     logger.warning("[%s] Failed updating MediaMTX path for %s: %s", self.id, mode.value, exc)
@@ -354,8 +380,9 @@ class CameraWorker:
                 p_main, p_sub = await self.mediamtx.ensure_camera_paths(
                     self.id,
                     self.cfg.main_rtsp,
-                    self.cfg.sub_rtsp,
-                    main_on_demand=(rec_mode == RecordingMode.POST_ONLY),
+                    self.cfg.sub_rtsp if self.cfg.has_substream else "",
+                    main_on_demand=(self.cfg.has_substream and rec_mode == RecordingMode.POST_ONLY),
+                    has_substream=self.cfg.has_substream,
                 )
             except Exception:
                 # Roll back cleanly to previous direct streams
@@ -384,12 +411,13 @@ class CameraWorker:
             if self.mediamtx and self.mediamtx.enabled:
                 await self.mediamtx.remove_camera_paths(self.id)
 
+            direct_sub = self._direct_motion_rtsp
             self.rtsp_transport = mode
             self.state_store.update_camera_state(self.id, rtsp_transport=mode)
-            await self.recorder.reconfigure_endpoint(self.cfg.main_rtsp, self.cfg.sub_rtsp, mode)
+            await self.recorder.reconfigure_endpoint(self.cfg.main_rtsp, direct_sub, mode)
             if rec_was_running:
                 await self.recorder.start(rec_mode)
-            self.motion_runner.rtsp_url = self.cfg.sub_rtsp
+            self.motion_runner.rtsp_url = direct_sub
             self.motion_runner.rtsp_transport = mode
             if motion_was_running:
                 self.motion_runner.start()

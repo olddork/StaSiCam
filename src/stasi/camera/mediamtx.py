@@ -31,9 +31,33 @@ class MediaMTXClient:
     def enabled(self) -> bool:
         return bool(self.api_url and self.rtsp_base)
 
+    def _has_distinct_sub(
+        self,
+        main_rtsp: str,
+        sub_rtsp: Optional[str] = "",
+        cam_id: str = "",
+    ) -> bool:
+        sub = (sub_rtsp or "").strip()
+        if not sub or sub == (main_rtsp or "").strip():
+            return False
+        if cam_id and self.rtsp_base and sub == f"{self.rtsp_base}/{cam_id}_main":
+            return False
+        return True
+
+    def path_name_for(
+        self,
+        cam_id: str,
+        target: str = "main",
+        has_distinct_sub: bool = True,
+    ) -> str:
+        """Resolves logical stream target ('main' or 'sub') to an active MediaMTX path name."""
+        if target == "sub" and has_distinct_sub:
+            return f"{cam_id}_sub"
+        return f"{cam_id}_main"
+
     def proxy_urls_for(self, cam_id: str, has_distinct_sub: bool = True) -> tuple[str, str]:
-        main_url = f"{self.rtsp_base}/{cam_id}_main"
-        sub_url = f"{self.rtsp_base}/{cam_id}_sub" if has_distinct_sub else main_url
+        main_url = f"{self.rtsp_base}/{self.path_name_for(cam_id, 'main', has_distinct_sub)}"
+        sub_url = f"{self.rtsp_base}/{self.path_name_for(cam_id, 'sub', has_distinct_sub)}"
         return main_url, sub_url
 
     def _request_sync(
@@ -130,35 +154,40 @@ class MediaMTXClient:
         self,
         cam_id: str,
         main_rtsp: str,
-        sub_rtsp: str,
+        sub_rtsp: str = "",
         main_on_demand: bool = False,
+        has_substream: Optional[bool] = None,
     ) -> tuple[str, str]:
         """
         Registers/updates main (and optional sub) proxy paths in MediaMTX and returns localhost URLs.
-        - `<cam_id>_sub` is always 24/7 UDP (`sourceOnDemand=False`) so camera liveness resets via UDP RTCP RRs
-          without 60s/110s TCP drops or 2-slot collisions.
-        - On dual-stream cameras, `<cam_id>_main` ALWAYS pulls upstream over TCP so large 2K H.264 keyframes
-          never suffer Wi-Fi UDP packet loss / frame smearing:
-            * `main_on_demand=True` (`post_only`): opens TCP only during clips (`sourceOnDemandCloseAfter=10s`),
-              leaving camera Slot #2 free when idle and avoiding 60s/110s TCP resets altogether.
-            * `main_on_demand=False` (`pre_post` / `continuous`): keeps persistent TCP for the RAM ring
-              while `<cam_id>_sub` remains isolated on 24/7 UDP.
+        - `<cam_id>_main` ALWAYS pulls upstream over TCP so large HD/2K H.264 keyframes never suffer
+          Wi-Fi UDP packet loss / frame smearing:
+            * Dual-stream + `main_on_demand=True` (`post_only`): opens TCP only during clips
+              (`sourceOnDemandCloseAfter=10s`), leaving camera Slot #2 free when idle.
+            * Dual-stream + `main_on_demand=False` (`pre_post` / `continuous`): keeps persistent TCP
+              for the RAM ring while `<cam_id>_sub` remains isolated on 24/7 UDP.
+            * Single-stream (`has_substream=False`): registers ONLY `<cam_id>_main` on persistent TCP
+              (`sourceOnDemand=False`) so MediaMTX pulls once and fans out locally to motion + recording.
+        - `<cam_id>_sub` is registered ONLY when a distinct substream exists (24/7 UDP, `sourceOnDemand=False`).
         """
-        distinct_sub = bool(sub_rtsp and sub_rtsp != main_rtsp)
+        distinct_sub = self._has_distinct_sub(main_rtsp, sub_rtsp, cam_id)
+        if has_substream is not None:
+            distinct_sub = bool(has_substream) and distinct_sub
         effective_main_on_demand = bool(main_on_demand and distinct_sub)
-        main_transport = "tcp" if distinct_sub else self.upstream_transport
+        clean_main = (main_rtsp or "").strip()
+        clean_sub = (sub_rtsp or "").strip()
 
         def _sync_all() -> None:
             self._upsert_path_sync(
                 f"{cam_id}_main",
-                main_rtsp,
-                transport=main_transport,
+                clean_main,
+                transport="tcp",
                 on_demand=effective_main_on_demand,
             )
             if distinct_sub:
                 self._upsert_path_sync(
                     f"{cam_id}_sub",
-                    sub_rtsp,
+                    clean_sub,
                     transport=self.upstream_transport,
                     on_demand=False,
                 )
@@ -182,7 +211,7 @@ class MediaMTXClient:
         cam_id: str,
         target: str,
         main_rtsp: str,
-        sub_rtsp: str,
+        sub_rtsp: str = "",
         main_on_demand: bool = True,
     ) -> str:
         """
@@ -190,13 +219,18 @@ class MediaMTXClient:
         (re-registering if MediaMTX restarted) without waiting for `ready: true`, since MediaMTX only
         starts an on-demand source once `ffmpeg` connects to `:8554`.
         """
-        distinct_sub = bool(sub_rtsp and sub_rtsp != main_rtsp)
-        path_name = f"{cam_id}_sub" if (target == "sub" and distinct_sub) else f"{cam_id}_main"
+        distinct_sub = self._has_distinct_sub(main_rtsp, sub_rtsp, cam_id)
+        effective_main_on_demand = bool(main_on_demand and distinct_sub)
+        path_name = self.path_name_for(cam_id, target, has_distinct_sub=distinct_sub)
         state = await asyncio.to_thread(self.check_path_state_sync, path_name, False)
         if state == "missing":
             try:
                 await self.ensure_camera_paths(
-                    cam_id, main_rtsp, sub_rtsp, main_on_demand=main_on_demand
+                    cam_id,
+                    main_rtsp,
+                    sub_rtsp if distinct_sub else "",
+                    main_on_demand=effective_main_on_demand,
+                    has_substream=distinct_sub,
                 )
                 logger.warning(
                     "[%s] MediaMTX on-demand path %r was missing (proxy restarted?); re-registered camera paths",
@@ -214,7 +248,7 @@ class MediaMTXClient:
         cam_id: str,
         target: str,
         main_rtsp: str,
-        sub_rtsp: str,
+        sub_rtsp: str = "",
         stop_event: Optional[asyncio.Event] = None,
         wake_event: Optional[asyncio.Event] = None,
         max_wait_seconds: float = 12.0,
@@ -223,10 +257,11 @@ class MediaMTXClient:
     ) -> tuple[str, float, bool]:
         """
         Polls MediaMTX until persistent `<cam_id>_<target>` has `ready: true` and `bytesReceived > 0`.
-        Automatically re-registers both camera paths if MediaMTX restarted and lost dynamic config.
+        Automatically re-registers camera paths if MediaMTX restarted and lost dynamic config.
         """
-        distinct_sub = bool(sub_rtsp and sub_rtsp != main_rtsp)
-        path_name = f"{cam_id}_sub" if (target == "sub" and distinct_sub) else f"{cam_id}_main"
+        distinct_sub = self._has_distinct_sub(main_rtsp, sub_rtsp, cam_id)
+        effective_main_on_demand = bool(main_on_demand and distinct_sub)
+        path_name = self.path_name_for(cam_id, target, has_distinct_sub=distinct_sub)
         start_mono = time.monotonic()
         re_registered = False
 
@@ -243,7 +278,11 @@ class MediaMTXClient:
             if state == "missing":
                 try:
                     await self.ensure_camera_paths(
-                        cam_id, main_rtsp, sub_rtsp, main_on_demand=main_on_demand
+                        cam_id,
+                        main_rtsp,
+                        sub_rtsp if distinct_sub else "",
+                        main_on_demand=effective_main_on_demand,
+                        has_substream=distinct_sub,
                     )
                     if not re_registered:
                         logger.warning(

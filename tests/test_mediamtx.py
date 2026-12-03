@@ -58,11 +58,12 @@ async def test_mediamtx_hybrid_post_only_uses_ondemand_tcp_main_and_persistent_u
     assert upserted["cam1_sub"]["rtspTransport"] == "udp"
     assert upserted["cam1_sub"]["sourceOnDemand"] is False
 
-    # Single-stream camera (sub == main): keeps upstream_transport (udp) so motion does not drop every 60s
+    # Single-stream camera (sub == main): registers ONLY <cam>_main over persistent TCP (no <cam>_sub)
     upserted.clear()
     await client.ensure_camera_paths("cam3", "rtsp://cam/only", "rtsp://cam/only", main_on_demand=False)
-    assert upserted["cam3_main"]["rtspTransport"] == "udp"
+    assert upserted["cam3_main"]["rtspTransport"] == "tcp"
     assert upserted["cam3_main"]["sourceOnDemand"] is False
+    assert "cam3_sub" not in upserted
 
 
 @pytest.mark.asyncio
@@ -302,3 +303,232 @@ async def test_motion_runner_eof_waits_for_clean_reap_without_signaling_exited_c
     assert "-analyzeduration" in spawned_cmds[0]
     assert "-probesize" in spawned_cmds[0]
     assert signals_sent == []
+
+
+@pytest.mark.asyncio
+async def test_mediamtx_single_stream_registers_only_main_tcp_and_resolves_sub_lookup_to_main() -> None:
+    client = MediaMTXClient(
+        api_url="http://127.0.0.1:9997",
+        rtsp_base="rtsp://127.0.0.1:8554",
+        upstream_transport="udp",
+    )
+    registered: dict[str, dict[str, Any]] = {}
+    calls: list[tuple[str, str]] = []
+
+    def fake_request(method: str, path: str, payload=None, timeout: float = 3.0) -> tuple[int, str]:
+        calls.append((method, path))
+        if method == "PATCH":
+            name = path.rsplit("/", 1)[-1]
+            if name in registered:
+                registered[name] = dict(payload or {})
+                return 200, ""
+            return 404, '{"status":"error","error":"path not found"}'
+        if method == "POST" and path.startswith("/v3/config/paths/add/"):
+            name = path.rsplit("/", 1)[-1]
+            registered[name] = dict(payload or {})
+            return 200, ""
+        if method == "DELETE" and path.startswith("/v3/config/paths/delete/"):
+            name = path.rsplit("/", 1)[-1]
+            registered.pop(name, None)
+            return 200, ""
+        if method == "GET" and path.startswith("/v3/paths/get/"):
+            name = path.rsplit("/", 1)[-1]
+            if name not in registered:
+                return 404, '{"status":"error","error":"path not found"}'
+            return 200, json.dumps({"name": name, "ready": True, "bytesReceived": 8192})
+        return 500, "unexpected"
+
+    client._request_sync = fake_request  # type: ignore[method-assign]
+
+    # Single-stream camera (sub_rtsp="") even with main_on_demand=True registers ONLY cam_s_main (persistent TCP)
+    p_main, p_sub = await client.ensure_camera_paths(
+        "cam_s",
+        "rtsp://192.168.1.90:554/stream1",
+        "",
+        main_on_demand=True,
+    )
+    assert p_main == "rtsp://127.0.0.1:8554/cam_s_main"
+    assert p_sub == "rtsp://127.0.0.1:8554/cam_s_main"
+    assert list(registered.keys()) == ["cam_s_main"]
+    assert registered["cam_s_main"]["source"] == "rtsp://192.168.1.90:554/stream1"
+    assert registered["cam_s_main"]["rtspTransport"] == "tcp"
+    assert registered["cam_s_main"]["sourceOnDemand"] is False
+    assert client.path_name_for("cam_s", "sub", has_distinct_sub=False) == "cam_s_main"
+    assert client.proxy_urls_for("cam_s", has_distinct_sub=False) == (p_main, p_main)
+
+    # Simulate MediaMTX restart wiping dynamic paths: ensure_path_configured(target="sub") re-registers ONLY cam_s_main
+    registered.clear()
+    calls.clear()
+    cfg_state = await client.ensure_path_configured(
+        "cam_s", "sub", "rtsp://192.168.1.90:554/stream1", "", main_on_demand=True
+    )
+    assert cfg_state == "configured"
+    assert ("GET", "/v3/paths/get/cam_s_main") in calls
+    assert not any("cam_s_sub" in p and m in ("GET", "POST", "PATCH") for m, p in calls)
+    assert list(registered.keys()) == ["cam_s_main"]
+    assert registered["cam_s_main"]["sourceOnDemand"] is False
+
+    # Simulate MediaMTX restart again: wait_until_path_ready(target="sub") with local proxy URL as sub_rtsp
+    # still resolves to cam_s_main and never creates a recursive cam_s_sub path
+    registered.clear()
+    calls.clear()
+    state, _waited, rereg = await client.wait_until_path_ready(
+        cam_id="cam_s",
+        target="sub",
+        main_rtsp="rtsp://192.168.1.90:554/stream1",
+        sub_rtsp="rtsp://127.0.0.1:8554/cam_s_main",
+        max_wait_seconds=2.0,
+        poll_interval=0.05,
+        main_on_demand=True,
+    )
+    assert state == "ready"
+    assert rereg is True
+    assert list(registered.keys()) == ["cam_s_main"]
+    assert registered["cam_s_main"]["rtspTransport"] == "tcp"
+    assert registered["cam_s_main"]["sourceOnDemand"] is False
+    assert not any("cam_s_sub" in p and m in ("GET", "POST", "PATCH") for m, p in calls)
+
+
+@pytest.mark.asyncio
+async def test_worker_single_stream_proxy_and_direct_routing_and_health(tmp_path: Path) -> None:
+    cam_single = CameraConfig(
+        id="cam_single",
+        short_id="sg",
+        name="Single Stream",
+        main_rtsp="rtsp://192.168.1.90:554/stream1",
+        recording_mode=RecordingMode.PRE_POST,
+        rtsp_transport="proxy",
+        motion=MotionConfig(enabled=True),
+    )
+    assert cam_single.has_substream is False
+
+    mtx = MediaMTXClient(
+        api_url="http://127.0.0.1:9997",
+        rtsp_base="rtsp://127.0.0.1:8554",
+        upstream_transport="udp",
+    )
+    upserted: dict[str, dict[str, Any]] = {}
+    api_calls: list[tuple[str, str]] = []
+
+    def fake_request(method: str, path: str, payload=None, timeout: float = 3.0) -> tuple[int, str]:
+        api_calls.append((method, path))
+        if method == "PATCH":
+            return 404, "not found"
+        if method == "POST" and path.startswith("/v3/config/paths/add/"):
+            name = path.rsplit("/", 1)[-1]
+            upserted[name] = dict(payload or {})
+            return 200, ""
+        return 200, '{"status":"ok"}'
+
+    mtx._request_sync = fake_request  # type: ignore[method-assign]
+
+    async def noop_alert(_ev: MotionAlertEvent) -> None:
+        pass
+
+    worker = CameraWorker(
+        cam_cfg=cam_single,
+        rec_settings=RecordingSettings(default_mode=RecordingMode.PRE_POST),
+        ffmpeg_bin="ffmpeg",
+        spool_dir=tmp_path / "spool",
+        ram_dir=tmp_path / "ram",
+        continuous_dir=tmp_path / "cont",
+        state_store=RuntimeStateStore(tmp_path / "state.json"),
+        on_motion_alert=noop_alert,
+        rtsp_transport="proxy",
+        mediamtx=mtx,
+    )
+
+    # Before start: direct URLs already fall back to main_rtsp (never empty "")
+    assert worker.recorder.main_rtsp == "rtsp://192.168.1.90:554/stream1"
+    assert worker.recorder.sub_rtsp == "rtsp://192.168.1.90:554/stream1"
+    assert worker.motion_runner.rtsp_url == "rtsp://192.168.1.90:554/stream1"
+    assert worker.motion_runner.raw_sub_rtsp == "rtsp://192.168.1.90:554/stream1"
+
+    async def fake_rec_start(_mode=None) -> None:
+        pass
+
+    async def fake_rec_stop() -> None:
+        pass
+
+    def fake_motion_start() -> None:
+        pass
+
+    async def fake_motion_stop() -> None:
+        pass
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(worker.recorder, "start", fake_rec_start)
+        mp.setattr(worker.recorder, "stop", fake_rec_stop)
+        mp.setattr(worker.motion_runner, "start", fake_motion_start)
+        mp.setattr(worker.motion_runner, "stop", fake_motion_stop)
+
+        # 1. Start in proxy mode -> registers ONLY cam_single_main (TCP) and routes BOTH recorder + motion to it
+        await worker.start()
+        assert list(upserted.keys()) == ["cam_single_main"]
+        assert upserted["cam_single_main"]["rtspTransport"] == "tcp"
+        assert upserted["cam_single_main"]["sourceOnDemand"] is False
+        assert worker.recorder.main_rtsp == "rtsp://127.0.0.1:8554/cam_single_main"
+        assert worker.recorder.sub_rtsp == "rtsp://127.0.0.1:8554/cam_single_main"
+        assert worker.motion_runner.rtsp_url == "rtsp://127.0.0.1:8554/cam_single_main"
+
+        # 2. Health check in PRE_POST requires both motion online and fresh ring (no _sub assumption)
+        worker.motion_runner.online = True
+        assert worker.is_healthy is False
+        worker.recorder.ring_dir.mkdir(parents=True, exist_ok=True)
+        (worker.recorder.ring_dir / "seg_1000_000001.ts").write_bytes(b"tsdata")
+        assert worker.is_healthy is True
+
+        # 3. Switching to POST_ONLY in proxy mode keeps cam_single_main persistent (sourceOnDemand=False)
+        upserted.clear()
+        await worker.set_recording_mode(RecordingMode.POST_ONLY)
+        worker.recorder._mode = RecordingMode.POST_ONLY
+        assert list(upserted.keys()) == ["cam_single_main"]
+        assert upserted["cam_single_main"]["sourceOnDemand"] is False
+        assert worker.is_healthy is True
+
+        # 4. Live transport toggle proxy -> direct tcp routes motion + recorder to main_rtsp (not "")
+        api_calls.clear()
+        await worker.set_rtsp_transport("tcp")
+        assert worker.rtsp_transport == "tcp"
+        assert worker.recorder.main_rtsp == "rtsp://192.168.1.90:554/stream1"
+        assert worker.recorder.sub_rtsp == "rtsp://192.168.1.90:554/stream1"
+        assert worker.motion_runner.rtsp_url == "rtsp://192.168.1.90:554/stream1"
+        assert ("DELETE", "/v3/config/paths/delete/cam_single_main") in api_calls
+
+        # 5. Live transport toggle direct tcp -> proxy restores <cam>_main fan-out
+        upserted.clear()
+        await worker.set_rtsp_transport("proxy")
+        assert worker.rtsp_transport == "proxy"
+        assert list(upserted.keys()) == ["cam_single_main"]
+        assert worker.recorder.main_rtsp == "rtsp://127.0.0.1:8554/cam_single_main"
+        assert worker.recorder.sub_rtsp == "rtsp://127.0.0.1:8554/cam_single_main"
+        assert worker.motion_runner.rtsp_url == "rtsp://127.0.0.1:8554/cam_single_main"
+
+    # 6. Boot-time MediaMTX unreachable fallback -> direct UDP with main_rtsp (never "")
+    broken_mtx = MediaMTXClient(api_url="http://127.0.0.1:9997", rtsp_base="rtsp://127.0.0.1:8554")
+
+    def fail_request(*_args, **_kwargs) -> tuple[int, str]:
+        return 0, "connection refused"
+
+    broken_mtx._request_sync = fail_request  # type: ignore[method-assign]
+    fallback_worker = CameraWorker(
+        cam_cfg=cam_single,
+        rec_settings=RecordingSettings(default_mode=RecordingMode.POST_ONLY),
+        ffmpeg_bin="ffmpeg",
+        spool_dir=tmp_path / "spool2",
+        ram_dir=tmp_path / "ram2",
+        continuous_dir=tmp_path / "cont2",
+        state_store=RuntimeStateStore(tmp_path / "state2.json"),
+        on_motion_alert=noop_alert,
+        rtsp_transport="proxy",
+        mediamtx=broken_mtx,
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(fallback_worker.recorder, "start", fake_rec_start)
+        mp.setattr(fallback_worker.motion_runner, "start", fake_motion_start)
+        await fallback_worker.start()
+
+    assert fallback_worker.rtsp_transport == "udp"
+    assert fallback_worker.recorder.main_rtsp == "rtsp://192.168.1.90:554/stream1"
+    assert fallback_worker.recorder.sub_rtsp == "rtsp://192.168.1.90:554/stream1"
+    assert fallback_worker.motion_runner.rtsp_url == "rtsp://192.168.1.90:554/stream1"
